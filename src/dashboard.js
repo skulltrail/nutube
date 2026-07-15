@@ -2269,7 +2269,12 @@ function renderVideos() {
     filteredVideos = [...baseVideos];
   }
 
-  if (smartSortEnabled) {
+  // The subscriptions feed should always read as a timeline. YouTube's nested
+  // response is not guaranteed to arrive in publish order, so normalize it
+  // here and keep undated items after videos with a known relative date.
+  if (currentTab === 'subscriptions' && !query) {
+    filteredVideos.sort(compareSubscriptionVideosByPublishTime);
+  } else if (smartSortEnabled) {
     filteredVideos.sort((a, b) => scoreVideo(b) - scoreVideo(a));
   }
 
@@ -2280,6 +2285,9 @@ function renderVideos() {
     const unavailable = isUnavailableVideo(video);
     const annotation = getVideoAnnotation(video.id);
     const hasAnnotation = annotation.note || (annotation.tags && annotation.tags.length > 0);
+    const publishedAt = currentTab === 'subscriptions'
+      ? (video.publishedAt || 'Publish time unavailable')
+      : '';
     const thumbnailMarkup = video.thumbnail
       ? `<img class="video-thumbnail" src="${fixUrl(video.thumbnail)}" alt="" loading="lazy">`
       : `<div class="video-thumbnail video-thumbnail-fallback">Unavailable</div>`;
@@ -2294,7 +2302,7 @@ function renderVideos() {
       </div>
       <div class="video-info">
         <div class="video-title" title="${escapeHtml(video.title)}">${escapeHtml(video.title)}</div>
-        <div class="video-channel">${escapeHtml(video.channel)}</div>
+        <div class="video-channel">${escapeHtml(video.channel)}${publishedAt ? ` · ${escapeHtml(publishedAt)}` : ''}</div>
       </div>
       <div class="video-meta">
         ${unavailable ? '<span class="unavailable-indicator" title="Unavailable video">Unavailable</span>' : ''}
@@ -2430,16 +2438,16 @@ function scrollFocusedIntoView() {
   }
 }
 
-// Parse relative time text (e.g., "3 days ago") to timestamp
-function parseRelativeTime(text) {
+function parseRelativeAgeMs(text) {
   if (!text) return undefined;
   const lowerText = text.toLowerCase();
+  if (/\bjust now\b/.test(lowerText)) return 0;
+
   const match = lowerText.match(/(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago/);
   if (!match) return undefined;
 
   const num = parseInt(match[1], 10);
   const unit = match[2];
-  const now = Date.now();
   const msPerUnit = {
     second: 1000,
     minute: 60 * 1000,
@@ -2449,7 +2457,23 @@ function parseRelativeTime(text) {
     month: 30 * 24 * 60 * 60 * 1000,
     year: 365 * 24 * 60 * 60 * 1000,
   };
-  return now - num * (msPerUnit[unit] || 0);
+  return num * (msPerUnit[unit] || 0);
+}
+
+// Parse relative time text (e.g., "3 days ago") to timestamp
+function parseRelativeTime(text) {
+  const ageMs = parseRelativeAgeMs(text);
+  return ageMs === undefined ? undefined : Date.now() - ageMs;
+}
+
+function compareSubscriptionVideosByPublishTime(a, b) {
+  const aAgeMs = parseRelativeAgeMs(a.publishedAt);
+  const bAgeMs = parseRelativeAgeMs(b.publishedAt);
+
+  if (aAgeMs === undefined && bAgeMs === undefined) return 0;
+  if (aAgeMs === undefined) return 1;
+  if (bAgeMs === undefined) return -1;
+  return aAgeMs - bAgeMs;
 }
 
 // Derive channel activity from subscription videos
