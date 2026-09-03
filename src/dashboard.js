@@ -177,6 +177,7 @@ const DEFAULT_SETTINGS = {
   operationConcurrency: 4,
   operationRetries: 2,
   fuzzyThreshold: 0.45,
+  watchedThreshold: 70,
   keymap: {
     delete: 'x',
     move: 'm',
@@ -305,6 +306,7 @@ const tabPlaylists = document.getElementById('tab-playlists');
 const playlistsCountEl = document.getElementById('playlists-count');
 const breadcrumbEl = document.getElementById('breadcrumb');
 const breadcrumbNameEl = document.getElementById('breadcrumb-name');
+const openSettingsButton = document.getElementById('open-settings');
 
 let contextMenuActions = [];
 
@@ -398,6 +400,19 @@ function requestDashboardFocus() {
   setTimeout(forceDashboardFocus, 120);
 }
 
+function openSettingsPage() {
+  try {
+    if (typeof chrome.runtime.openOptionsPage === 'function') {
+      chrome.runtime.openOptionsPage();
+      return;
+    }
+  } catch (error) {
+    warnLog('Failed to open extension options page directly:', error);
+  }
+
+  window.open(chrome.runtime.getURL('options.html'), '_blank');
+}
+
 function hideContextMenu() {
   if (!contextMenuEl) return;
   contextMenuEl.classList.remove('visible');
@@ -446,6 +461,17 @@ function runContextMenuAction(actionIndex) {
   }
 }
 
+function runShortcutAction(action) {
+  try {
+    const result = executeShortcutAction(action);
+    if (result && typeof result.catch === 'function') {
+      result.catch(error => errorLog('Shortcut action failed:', action, error));
+    }
+  } catch (error) {
+    errorLog('Shortcut action failed:', action, error);
+  }
+}
+
 // Render keyboard shortcuts based on current tab
 // Safe: all content is hardcoded static strings, no user input
 function renderShortcuts() {
@@ -455,23 +481,23 @@ function renderShortcuts() {
       {
         title: 'Actions',
         shortcuts: [
-          { keys: ['x', 'd'], desc: 'Delete' },
-          { keys: ['m'], desc: 'Move to playlist' },
-          { keys: ['1-9'], desc: 'Quick move' },
+          { keys: ['x', 'd'], desc: 'Delete', action: 'delete' },
+          { keys: ['m'], desc: 'Move to playlist', action: 'move' },
+          { keys: ['1-9'], desc: 'Quick move', action: 'move' },
           { keys: ['t', 'b'], desc: 'Move top/bottom' },
-          { keys: ['w'], desc: 'Toggle watched' },
-          { keys: ['H'], desc: 'Hide watched' },
-          { keys: ['W'], desc: 'Purge watched' },
-          { keys: ['u'], desc: 'Undo' },
+          { keys: ['w'], desc: 'Toggle watched', action: 'toggle-watched' },
+          { keys: ['H'], desc: 'Hide watched', action: 'toggle-hide-watched' },
+          { keys: ['W'], desc: 'Purge watched', action: 'purge-watched' },
+          { keys: ['u'], desc: 'Undo', action: 'undo' },
         ]
       },
       {
         title: 'Selection',
         shortcuts: [
-          { keys: ['v'], desc: 'Visual Line (range)' },
-          { keys: ['⌃v'], desc: 'Visual Block (toggle)' },
+          { keys: ['v'], desc: 'Visual Line (range)', action: 'visual-line' },
+          { keys: ['⌃v'], desc: 'Visual Block (toggle)', action: 'visual-block' },
           { keys: ['Space'], desc: 'Open / select (⌃v)' },
-          { keys: ['⌃a'], desc: 'Select all' },
+          { keys: ['⌃a'], desc: 'Select all', action: 'select-all' },
         ]
       },
       {
@@ -480,21 +506,22 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['o', '↵'], desc: 'Open' },
-          { keys: ['y'], desc: 'Copy URL' },
-          { keys: ['e'], desc: 'Edit note/tags' },
-          { keys: ['I'], desc: 'Smart sort' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: ['o', '↵'], desc: 'Open', action: 'open' },
+          { keys: ['y'], desc: 'Copy URL', action: 'copy-url' },
+          { keys: ['e'], desc: 'Edit note/tags', action: 'edit-annotation' },
+          { keys: ['I'], desc: 'Smart sort', action: 'smart-sort' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: ['r'], desc: 'Refresh', action: 'refresh' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
@@ -502,21 +529,21 @@ function renderShortcuts() {
       {
         title: 'Actions',
         shortcuts: [
-          { keys: ['w'], desc: 'Toggle watched' },
-          { keys: ['H'], desc: 'Hide watched' },
-          { keys: ['h'], desc: 'Hide video' },
-          { keys: ['f'], desc: 'Toggle WL filter' },
-          { keys: ['m'], desc: 'Add to playlist' },
-          { keys: ['1-9'], desc: 'Quick add' },
+          { keys: ['w'], desc: 'Toggle watched', action: 'toggle-watched' },
+          { keys: ['H'], desc: 'Hide watched', action: 'toggle-hide-watched' },
+          { keys: ['h'], desc: 'Hide video', action: 'hide-video' },
+          { keys: ['f'], desc: 'Toggle WL filter', action: 'toggle-wl-filter' },
+          { keys: ['m'], desc: 'Add to playlist', action: 'move' },
+          { keys: ['1-9'], desc: 'Quick add', action: 'move' },
         ]
       },
       {
         title: 'Selection',
         shortcuts: [
-          { keys: ['v'], desc: 'Visual Line (range)' },
-          { keys: ['⌃v'], desc: 'Visual Block (toggle)' },
+          { keys: ['v'], desc: 'Visual Line (range)', action: 'visual-line' },
+          { keys: ['⌃v'], desc: 'Visual Block (toggle)', action: 'visual-block' },
           { keys: ['Space'], desc: 'Toggle WL / select (⌃v)' },
-          { keys: ['⌃a'], desc: 'Select all' },
+          { keys: ['⌃a'], desc: 'Select all', action: 'select-all' },
         ]
       },
       {
@@ -525,21 +552,22 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['o', '↵'], desc: 'Open' },
-          { keys: ['y'], desc: 'Copy URL' },
-          { keys: ['e'], desc: 'Edit note/tags' },
-          { keys: ['I'], desc: 'Smart sort' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: ['o', '↵'], desc: 'Open', action: 'open' },
+          { keys: ['y'], desc: 'Copy URL', action: 'copy-url' },
+          { keys: ['e'], desc: 'Edit note/tags', action: 'edit-annotation' },
+          { keys: ['I'], desc: 'Smart sort', action: 'smart-sort' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: ['r'], desc: 'Refresh', action: 'refresh' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
@@ -547,9 +575,9 @@ function renderShortcuts() {
       {
         title: 'Actions',
         shortcuts: [
-          { keys: ['Space', 'p'], desc: 'Preview' },
-          { keys: ['x', 'd'], desc: 'Unsubscribe' },
-          { keys: ['u'], desc: 'Undo' },
+          { keys: ['Space', 'p'], desc: 'Preview', action: 'preview-channel' },
+          { keys: ['x', 'd'], desc: 'Unsubscribe', action: 'delete' },
+          { keys: ['u'], desc: 'Undo', action: 'undo' },
         ]
       },
       {
@@ -558,7 +586,7 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
@@ -573,13 +601,14 @@ function renderShortcuts() {
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['o', '↵'], desc: 'Open channel' },
-          { keys: ['y'], desc: 'Copy URL' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: ['o', '↵'], desc: 'Open channel', action: 'open' },
+          { keys: ['y'], desc: 'Copy URL', action: 'copy-url' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: ['r'], desc: 'Refresh', action: 'refresh' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
@@ -587,18 +616,18 @@ function renderShortcuts() {
       {
         title: 'Playlist List',
         shortcuts: [
-          { keys: ['↵'], desc: 'Open playlist' },
-          { keys: ['n'], desc: 'New playlist' },
-          { keys: ['x', 'd'], desc: 'Delete playlist' },
+          { keys: ['↵'], desc: 'Open playlist', action: 'open' },
+          { keys: ['n'], desc: 'New playlist', action: 'new-playlist' },
+          { keys: ['x', 'd'], desc: 'Delete playlist', action: 'delete' },
         ]
       },
       {
         title: 'Inside Playlist',
         shortcuts: [
-          { keys: ['x', 'd'], desc: 'Remove from playlist' },
-          { keys: ['w'], desc: 'Toggle watched' },
-          { keys: ['H'], desc: 'Hide watched' },
-          { keys: ['Esc'], desc: 'Back to list' },
+          { keys: ['x', 'd'], desc: 'Remove from playlist', action: 'delete' },
+          { keys: ['w'], desc: 'Toggle watched', action: 'toggle-watched' },
+          { keys: ['H'], desc: 'Hide watched', action: 'toggle-hide-watched' },
+          { keys: ['Esc'], desc: 'Back to list', action: 'back-playlist-list' },
         ]
       },
       {
@@ -607,19 +636,20 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['e'], desc: 'Edit note/tags' },
-          { keys: ['I'], desc: 'Smart sort' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: ['r'], desc: 'Refresh', action: 'refresh' },
+          { keys: ['e'], desc: 'Edit note/tags', action: 'edit-annotation' },
+          { keys: ['I'], desc: 'Smart sort', action: 'smart-sort' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
@@ -627,16 +657,26 @@ function renderShortcuts() {
 
   const tabCategories = categories[currentTab] || categories.watchlater;
 
+  const renderShortcut = (shortcut) => {
+    const content = `
+      ${shortcut.keys.map(k => `<span class="key">${k}</span>`).join('')}
+      <span class="shortcut-desc">${shortcut.desc}</span>
+    `;
+    if (!shortcut.action) {
+      return `<div class="shortcut">${content}</div>`;
+    }
+    return `
+      <button class="shortcut shortcut-action" type="button" data-shortcut-action="${shortcut.action}" title="${shortcut.desc}">
+        ${content}
+      </button>
+    `;
+  };
+
   // Render categorized shortcuts (safe: all content is static)
   shortcutsList.innerHTML = tabCategories.map(cat => `
     <div class="shortcut-category">
       <div class="shortcut-category-title">${cat.title}</div>
-      ${cat.shortcuts.map(s => `
-        <div class="shortcut">
-          ${s.keys.map(k => `<span class="key">${k}</span>`).join('')}
-          <span class="shortcut-desc">${s.desc}</span>
-        </div>
-      `).join('')}
+      ${cat.shortcuts.map(renderShortcut).join('')}
     </div>
   `).join('');
 }
@@ -983,8 +1023,8 @@ function parseDurationSeconds(duration) {
 function scoreVideo(video) {
   // Higher score means "watch now". Bias toward unwatched, recent, and medium-length videos.
   const progress = getWatchedProgress(video);
-  const watchedPenalty = progress >= 100 ? -1.8 : 0;
-  const halfWatchedBoost = progress > 0 && progress < 100 ? 0.7 : 0;
+  const watchedPenalty = isFullyWatched(video) ? -1.8 : 0;
+  const halfWatchedBoost = progress > 0 && !isFullyWatched(video) ? 0.7 : 0;
 
   const durationSeconds = parseDurationSeconds(video.duration);
   let durationScore = 0;
@@ -1047,6 +1087,25 @@ function mappedKey(action, fallback) {
   return value;
 }
 
+function isPlainShortcut(event, key) {
+  return event.key.toLowerCase() === key && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
+function isConfiguredPlainShortcut(event, key) {
+  if (!key || typeof key !== 'string' || key.length !== 1) return false;
+  return isPlainShortcut(event, key.toLowerCase());
+}
+
+function isShiftShortcut(event, key) {
+  return event.key.toLowerCase() === key && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
+function getWatchedThreshold() {
+  const threshold = Number(nutubeSettings?.watchedThreshold ?? DEFAULT_SETTINGS.watchedThreshold);
+  if (!Number.isFinite(threshold)) return DEFAULT_SETTINGS.watchedThreshold;
+  return Math.max(1, Math.min(100, Math.round(threshold)));
+}
+
 /**
  * Get the effective watched progress for a video (0-100).
  * Local overrides take precedence over YouTube's data.
@@ -1066,10 +1125,10 @@ function getWatchedProgress(video) {
 }
 
 /**
- * Check if a video is fully watched (100% or override).
+ * Check if a video is watched according to the configured threshold.
  */
 function isFullyWatched(video) {
-  return getWatchedProgress(video) >= 100;
+  return getWatchedProgress(video) >= getWatchedThreshold();
 }
 
 async function pruneStaleOverrides(loadedVideoIds) {
@@ -1577,6 +1636,207 @@ function getPrevTab() {
   if (currentTab === 'watchlater') return 'playlists';
   if (currentTab === 'subscriptions') return 'watchlater';
   return 'subscriptions';
+}
+
+function toggleVisualLineMode() {
+  if (currentTab === 'channels' || (currentTab === 'playlists' && playlistBrowserLevel === 'list')) return;
+  if (visualModeStart === null) {
+    visualModeStart = focusedIndex;
+    visualBlockMode = false;
+    selectedIndices.clear();
+    selectedIndices.add(focusedIndex);
+  } else {
+    visualModeStart = null;
+    visualBlockMode = false;
+  }
+  updateMode();
+  renderVideos();
+  setStatus(visualModeStart !== null ? 'Visual Line: j/k extend range, Esc exit' : 'Ready');
+}
+
+function toggleVisualBlockMode() {
+  if (currentTab === 'channels' || (currentTab === 'playlists' && playlistBrowserLevel === 'list')) return;
+  if (visualModeStart === null) {
+    visualModeStart = focusedIndex;
+    visualBlockMode = true;
+    selectedIndices.clear();
+    selectedIndices.add(focusedIndex);
+  } else {
+    visualModeStart = null;
+    visualBlockMode = false;
+  }
+  updateMode();
+  renderVideos();
+  setStatus(visualModeStart !== null ? 'Visual Block: Space toggle, j/k move, Esc exit' : 'Ready');
+}
+
+function selectAllVisibleVideos() {
+  if (currentTab === 'channels' || (currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
+    showToast('Select all is available in video lists', 'info');
+    return;
+  }
+  for (let i = 0; i < filteredVideos.length; i++) {
+    selectedIndices.add(i);
+  }
+  updateMode();
+  renderVideos();
+}
+
+function openFocusedItem() {
+  if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+    const playlist = filteredPlaylists[focusedIndex];
+    if (playlist) drillIntoPlaylist(playlist);
+    return;
+  }
+
+  if (currentTab === 'channels') {
+    const channel = filteredChannels[focusedIndex];
+    if (channel) {
+      window.open(`https://www.youtube.com/channel/${channel.id}`, '_blank');
+    }
+    return;
+  }
+
+  const video = filteredVideos[focusedIndex];
+  if (video) {
+    openVideoInYouTube(video);
+  }
+}
+
+function copyFocusedUrlToClipboard() {
+  let url = '';
+  if (currentTab === 'channels') {
+    const channel = filteredChannels[focusedIndex];
+    if (channel) {
+      url = `https://www.youtube.com/channel/${channel.id}`;
+    }
+  } else {
+    const video = filteredVideos[focusedIndex];
+    if (video) {
+      url = getVideoUrlForTab(video);
+      if (!url && isUnavailableVideo(video)) {
+        showToast('Unavailable videos do not have a YouTube URL.', 'info');
+      }
+    }
+  }
+
+  if (url) {
+    navigator.clipboard.writeText(url).then(() => {
+      showToast('URL copied to clipboard', 'success');
+    }).catch(() => {
+      showToast('Failed to copy URL', 'error');
+    });
+  }
+}
+
+function runDeleteActionForCurrentView() {
+  if (currentTab === 'watchlater') {
+    deleteVideos();
+  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+    deleteSelectedPlaylist();
+  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
+    deleteFromPlaylist();
+  } else if (currentTab === 'channels') {
+    const channel = filteredChannels[focusedIndex];
+    if (channel) confirmUnsubscribe(channel);
+  } else {
+    showToast('Cannot delete from subscriptions feed', 'info');
+  }
+}
+
+function runMoveActionForCurrentView() {
+  if (currentTab === 'watchlater' || currentTab === 'subscriptions') {
+    openModal();
+  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
+    openModal();
+  } else {
+    showToast('Press w to add to Watch Later', 'info');
+  }
+}
+
+function runUndoActionForCurrentView() {
+  if (currentTab === 'watchlater' || (currentTab === 'playlists' && playlistBrowserLevel === 'videos')) {
+    undo();
+  } else if (currentTab === 'channels') {
+    undoChannelUnsubscribe();
+  } else {
+    showToast('Nothing to undo', 'info');
+  }
+}
+
+function executeShortcutAction(action) {
+  switch (action) {
+    case 'delete':
+      return runDeleteActionForCurrentView();
+    case 'move':
+      return runMoveActionForCurrentView();
+    case 'toggle-watched':
+      if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
+        return toggleWatched();
+      }
+      return showToast('Watched status is available in video lists', 'info');
+    case 'toggle-hide-watched':
+      return toggleHideWatched();
+    case 'purge-watched':
+      if (currentTab === 'watchlater') {
+        return openPurgeDialog();
+      }
+      return showToast('Bulk purge only available in Watch Later', 'info');
+    case 'undo':
+      return runUndoActionForCurrentView();
+    case 'visual-line':
+      return toggleVisualLineMode();
+    case 'visual-block':
+      return toggleVisualBlockMode();
+    case 'select-all':
+      return selectAllVisibleVideos();
+    case 'search':
+      return searchInput.focus();
+    case 'open':
+      return openFocusedItem();
+    case 'copy-url':
+      return copyFocusedUrlToClipboard();
+    case 'edit-annotation':
+      if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
+        return editFocusedVideoAnnotation();
+      }
+      return showToast('Notes are available on videos', 'info');
+    case 'smart-sort':
+      return toggleSmartSort();
+    case 'export-backup':
+      return exportBackup();
+    case 'import-backup':
+      return importBackup();
+    case 'refresh':
+      return loadData();
+    case 'switch-tab':
+      return switchTab(getNextTab());
+    case 'cycle-theme':
+      return cycleTheme();
+    case 'help':
+      return toggleHelp();
+    case 'preview-channel': {
+      const channel = filteredChannels[focusedIndex];
+      if (channel) return openChannelPreview(channel);
+      return showToast('No channel selected', 'info');
+    }
+    case 'hide-video':
+      return toggleHideVideo();
+    case 'toggle-wl-filter':
+      return toggleHideWatchLater();
+    case 'new-playlist':
+      if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+        return createNewPlaylist();
+      }
+      return showToast('New playlist is available from the playlist list', 'info');
+    case 'back-playlist-list':
+      if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
+        return drillOutOfPlaylist();
+      }
+      return undefined;
+    default:
+      return undefined;
+  }
 }
 
 // Add to Watch Later (for subscriptions tab)
@@ -2147,7 +2407,18 @@ async function processWatchLaterDeleteQueue() {
     while (watchLaterDeleteQueue.length > 0) {
       const request = watchLaterDeleteQueue.shift();
       const result = await processWatchLaterDeleteRequest(request);
-      if (result.failedVideos.length > 0) {
+      const summary = typeof request.options.summary === 'function'
+        ? request.options.summary(result, request)
+        : null;
+
+      if (summary) {
+        updateToast(
+          request.toast,
+          summary.message,
+          summary.type,
+          summary.options || {}
+        );
+      } else if (result.failedVideos.length > 0) {
         updateToast(
           request.toast,
           `Deleted ${result.removedVideos.length}/${request.targets.length}. Restored ${result.failedVideos.length}.`,
@@ -2281,7 +2552,7 @@ function renderVideos() {
   videoList.innerHTML = filteredVideos.map((video, index) => {
     const inWL = currentTab === 'subscriptions' && isInWatchLater(video.id);
     const progress = getWatchedProgress(video);
-    const fullyWatched = progress >= 100;
+    const fullyWatched = isFullyWatched(video);
     const unavailable = isUnavailableVideo(video);
     const annotation = getVideoAnnotation(video.id);
     const hasAnnotation = annotation.note || (annotation.tags && annotation.tags.length > 0);
@@ -3807,9 +4078,16 @@ function applySortToPlaylists(playlistsToSort) {
   return sorted;
 }
 
-function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '', onConfirm: onConfirmDelete }) {
+function openWatchLaterBulkDeleteDialog({
+  title,
+  videosToDelete,
+  metricLabel = '',
+  summaryText = '',
+  confirmText = 'Remove All',
+  onConfirm: onConfirmDelete,
+}) {
   const purgeModal = document.getElementById('purge-modal');
-  if (purgeModal.style.display === 'flex') return;
+  if (purgeModal.classList.contains('visible')) return;
 
   if (videosToDelete.length === 0) {
     showToast(`No ${metricLabel || 'videos'} to remove`, 'info');
@@ -3818,11 +4096,16 @@ function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '
   const purgeTitle = document.getElementById('purge-title');
   const purgeList = document.getElementById('purge-list');
   const purgeCount = document.getElementById('purge-count');
+  const confirmBtn = document.getElementById('purge-confirm');
+  const cancelBtn = document.getElementById('purge-cancel');
 
   if (purgeTitle) {
     purgeTitle.textContent = title;
   }
-  purgeCount.textContent = `${videosToDelete.length} video(s)`;
+  purgeCount.textContent = summaryText || `${videosToDelete.length} video(s)`;
+  if (confirmBtn) {
+    confirmBtn.textContent = confirmText;
+  }
   purgeList.innerHTML = videosToDelete.map(video => {
     const metaLabel = metricLabel === 'unavailable videos'
       ? 'Unavailable'
@@ -3839,11 +4122,10 @@ function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '
   }).join('');
 
   purgeModal.style.display = 'flex';
-
-  const confirmBtn = document.getElementById('purge-confirm');
-  const cancelBtn = document.getElementById('purge-cancel');
+  purgeModal.classList.add('visible');
 
   const cleanup = () => {
+    purgeModal.classList.remove('visible');
     purgeModal.style.display = 'none';
     confirmBtn.removeEventListener('click', handleConfirm);
     cancelBtn.removeEventListener('click', onCancel);
@@ -3872,6 +4154,7 @@ function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '
   confirmBtn.addEventListener('click', handleConfirm);
   cancelBtn.addEventListener('click', onCancel);
   document.addEventListener('keydown', onKey, true);
+  confirmBtn.focus();
 }
 
 /**
@@ -3879,11 +4162,14 @@ function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '
  */
 function openPurgeDialog() {
   const sourceVideos = currentTab === 'watchlater' ? watchLaterVideos : videos;
+  const threshold = getWatchedThreshold();
   const watchedVideos = sourceVideos.filter(v => isFullyWatched(v));
   openWatchLaterBulkDeleteDialog({
     title: 'Remove Watched Videos',
     videosToDelete: watchedVideos,
-    metricLabel: 'watched videos',
+    metricLabel: `watched videos at ${threshold}%+`,
+    summaryText: `${watchedVideos.length} video(s) at or above ${threshold}% watched`,
+    confirmText: 'Delete Watched',
     onConfirm: executePurge,
   });
 }
@@ -3892,7 +4178,26 @@ function openPurgeDialog() {
  * Execute the bulk purge - remove all watched videos from Watch Later
  */
 async function executePurge(watchedVideos) {
-  await enqueueWatchLaterDeleteRequest(watchedVideos, { undoAction: 'delete' });
+  const threshold = getWatchedThreshold();
+  await enqueueWatchLaterDeleteRequest(watchedVideos, {
+    undoAction: 'delete',
+    summary: (result, request) => {
+      const deleted = result.removedVideos.length;
+      const failed = result.failedVideos.length;
+      const total = request.targets.length;
+      if (failed > 0) {
+        return {
+          message: `Deleted ${deleted}/${total} watched video(s) at ${threshold}%+. Failed ${failed}.`,
+          type: 'error',
+          options: { persist: true },
+        };
+      }
+      return {
+        message: `Deleted all ${deleted} watched video(s) at ${threshold}%+.`,
+        type: 'success',
+      };
+    },
+  });
 }
 
 async function moveToTop() {
@@ -4548,7 +4853,7 @@ document.addEventListener('keydown', (e) => {
   }
 
   // Handle 'gg' for go to top
-  if (e.key === 'g' && !e.ctrlKey && !e.metaKey) {
+  if (isPlainShortcut(e, 'g')) {
     if (pendingG) {
       // gg - go to top
       enableKeyboardNavMode();
@@ -4566,7 +4871,7 @@ document.addEventListener('keydown', (e) => {
   }
 
   // Reset pending g on other keys
-  if (pendingG && e.key !== 'g') {
+    if (pendingG && !isPlainShortcut(e, 'g')) {
     pendingG = false;
   }
 
@@ -4602,7 +4907,7 @@ document.addEventListener('keydown', (e) => {
     searchContainer?.classList.remove('active');
     updateMode();
     renderCurrentView();
-  } else if (e.key === 'j' || e.key === 'ArrowDown') {
+  } else if (isPlainShortcut(e, 'j') || e.key === 'ArrowDown') {
     e.preventDefault();
     enableKeyboardNavMode();
     // Cancel pending unsubscribe confirmation on navigation
@@ -4617,7 +4922,7 @@ document.addEventListener('keydown', (e) => {
     }
 
     renderCurrentView();
-  } else if (e.key === 'k' || e.key === 'ArrowUp') {
+  } else if (isPlainShortcut(e, 'k') || e.key === 'ArrowUp') {
     e.preventDefault();
     enableKeyboardNavMode();
     // Cancel pending unsubscribe confirmation on navigation
@@ -4647,7 +4952,7 @@ document.addEventListener('keydown', (e) => {
     updateMode();
     renderVideos();
     setStatus(visualModeStart !== null ? 'Visual Block: Space toggle, j/k move, Esc exit' : 'Ready');
-  } else if (e.key === 'G') {
+  } else if (isShiftShortcut(e, 'g')) {
     // Go to bottom
     enableKeyboardNavMode();
     const maxIndex = getMaxIndex();
@@ -4673,7 +4978,7 @@ document.addEventListener('keydown', (e) => {
     const pageSize = Math.floor(window.innerHeight / VIDEO_ITEM_HEIGHT_PX / 2);
     focusedIndex = Math.max(focusedIndex - pageSize, 0);
     renderCurrentView();
-  } else if (e.key === 'K') {
+  } else if (isShiftShortcut(e, 'k')) {
     // Shift+K: move video(s) up (Watch Later and Playlists)
     e.preventDefault();
     if (currentTab === 'watchlater') {
@@ -4681,7 +4986,7 @@ document.addEventListener('keydown', (e) => {
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
       movePlaylistVideoUp();
     }
-  } else if (e.key === 'J') {
+  } else if (isShiftShortcut(e, 'j')) {
     // Shift+J: move video(s) down (Watch Later and Playlists)
     e.preventDefault();
     if (currentTab === 'watchlater') {
@@ -4730,12 +5035,12 @@ document.addEventListener('keydown', (e) => {
     updateMode();
     renderVideos();
     setStatus(visualModeStart !== null ? 'Visual Line: j/k extend range, Esc exit' : 'Ready');
-  } else if (e.key === 'h') {
+  } else if (isPlainShortcut(e, 'h')) {
     // Hide video(s)
     if (currentTab === 'subscriptions') {
       toggleHideVideo();
     }
-  } else if (e.key === 'f') {
+  } else if (isPlainShortcut(e, 'f')) {
     // Toggle Watch Later filter (subscriptions tab only)
     if (currentTab === 'subscriptions') {
       toggleHideWatchLater();
@@ -4744,39 +5049,40 @@ document.addEventListener('keydown', (e) => {
     // Cycle through tabs (SHIFT+TAB goes backwards)
     e.preventDefault();
     switchTab(e.shiftKey ? getPrevTab() : getNextTab());
-  } else if (e.key === 'w' && !e.shiftKey) {
+  } else if (isPlainShortcut(e, 'w')) {
     // Toggle watched status (video views only, not playlist list)
     if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
       toggleWatched();
     }
-  } else if (e.key === 'H') {
+  } else if (isShiftShortcut(e, 'h')) {
     // Toggle hide watched (global)
     toggleHideWatched();
-  } else if (e.key === 'W') {
+  } else if (isShiftShortcut(e, 'w')) {
+    e.preventDefault();
     // Bulk purge watched videos
     if (currentTab === 'watchlater') {
       openPurgeDialog();
     } else {
       showToast('Bulk purge only available in Watch Later', 'info');
     }
-  } else if (e.key === 'n') {
+  } else if (isPlainShortcut(e, 'n')) {
     if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
       createNewPlaylist();
     }
-  } else if (e.key === 'R') {
+  } else if (isShiftShortcut(e, 'r')) {
     // Shift+R: Rename playlist
     if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
       renameSelectedPlaylist();
     }
-  } else if (e.key === 'S') {
+  } else if (isShiftShortcut(e, 's')) {
     // Shift+S: Sort playlists
     if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
       cycleSortMode();
     }
-  } else if (e.key === 'T') {
+  } else if (isShiftShortcut(e, 't')) {
     e.preventDefault();
     cycleTheme();
-  } else if (e.key === deleteActionKey || e.key === 'x' || e.key === 'd' || e.key === 'Delete' || e.key === 'Backspace') {
+  } else if (isConfiguredPlainShortcut(e, deleteActionKey) || isPlainShortcut(e, 'x') || isPlainShortcut(e, 'd') || e.key === 'Delete' || e.key === 'Backspace') {
     e.preventDefault();
     if (currentTab === 'watchlater') {
       deleteVideos();
@@ -4791,19 +5097,19 @@ document.addEventListener('keydown', (e) => {
     } else {
       showToast('Cannot delete from subscriptions feed', 'info');
     }
-  } else if (e.key === 't') {
+  } else if (isPlainShortcut(e, 't')) {
     if (currentTab === 'watchlater') {
       moveToTop();
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
       movePlaylistVideoToTop();
     }
-  } else if (e.key === 'b') {
+  } else if (isPlainShortcut(e, 'b')) {
     if (currentTab === 'watchlater') {
       moveToBottom();
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
       movePlaylistVideoToBottom();
     }
-  } else if (e.key === moveActionKey || e.key === 'm') {
+  } else if (isConfiguredPlainShortcut(e, moveActionKey) || isPlainShortcut(e, 'm')) {
     if (currentTab === 'watchlater' || currentTab === 'subscriptions') {
       openModal();
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
@@ -4864,19 +5170,19 @@ document.addEventListener('keydown', (e) => {
         openVideoInYouTube(video);
       }
     }
-  } else if (e.key === refreshActionKey || e.key === 'r') {
+  } else if (isConfiguredPlainShortcut(e, refreshActionKey) || isPlainShortcut(e, 'r')) {
     loadData();
-  } else if (e.key === 'I') {
+  } else if (isShiftShortcut(e, 'i')) {
     toggleSmartSort();
-  } else if (e.key === 'e') {
+  } else if (isPlainShortcut(e, 'e')) {
     if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
       editFocusedVideoAnnotation();
     }
-  } else if (e.key === 'B') {
+  } else if (isShiftShortcut(e, 'b')) {
     exportBackup();
-  } else if (e.key === 'L') {
+  } else if (isShiftShortcut(e, 'l')) {
     importBackup();
-  } else if (e.key === 'p') {
+  } else if (isPlainShortcut(e, 'p')) {
     // Preview channel (channels tab only)
     if (currentTab === 'channels') {
       const channel = filteredChannels[focusedIndex];
@@ -4886,7 +5192,7 @@ document.addEventListener('keydown', (e) => {
         showToast('No channel selected', 'info');
       }
     }
-  } else if (e.key === 'z' && !e.ctrlKey && !e.metaKey) {
+  } else if (isPlainShortcut(e, 'z')) {
     e.preventDefault();
     if (currentTab === 'watchlater') {
       undo();
@@ -4911,7 +5217,7 @@ document.addEventListener('keydown', (e) => {
       selectedIndices.add(i);
     }
     renderVideos();
-  } else if (e.key === 'u' && !e.ctrlKey && !e.metaKey) {
+  } else if (isPlainShortcut(e, 'u')) {
     // u: undo (vim-style, alternative to z)
     e.preventDefault();
     if (currentTab === 'watchlater') {
@@ -4919,7 +5225,7 @@ document.addEventListener('keydown', (e) => {
     } else if (currentTab === 'channels') {
       undoChannelUnsubscribe();
     }
-  } else if (e.key === 'o') {
+  } else if (isPlainShortcut(e, 'o')) {
     // o: open in YouTube (vim-style)
     e.preventDefault();
     if (currentTab === 'channels') {
@@ -4933,7 +5239,7 @@ document.addEventListener('keydown', (e) => {
         openVideoInYouTube(video);
       }
     }
-  } else if (e.key === 'y') {
+  } else if (isPlainShortcut(e, 'y')) {
     // y: yank/copy URL to clipboard (vim-style)
     e.preventDefault();
     let url = '';
@@ -5206,6 +5512,12 @@ tabWatchLater.addEventListener('click', () => switchTab('watchlater'));
 tabSubscriptions.addEventListener('click', () => switchTab('subscriptions'));
 tabChannels.addEventListener('click', () => switchTab('channels'));
 tabPlaylists.addEventListener('click', () => switchTab('playlists'));
+shortcutsList?.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-shortcut-action]');
+  if (!button || !shortcutsList.contains(button)) return;
+  event.preventDefault();
+  runShortcutAction(button.dataset.shortcutAction);
+});
 tabStrip?.addEventListener('scroll', updateTabOverflowIndicators);
 tabShiftBefore?.addEventListener('click', () => {
   if (!tabStrip) return;
@@ -5221,6 +5533,7 @@ tabShiftAfter?.addEventListener('click', () => {
     behavior: 'smooth',
   });
 });
+openSettingsButton?.addEventListener('click', openSettingsPage);
 window.addEventListener('resize', () => {
   updateTabRolodexClasses();
   updateTabOverflowIndicators();

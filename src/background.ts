@@ -32,13 +32,12 @@
 
 import { MessageType } from './types';
 
-type ControlMessage =
-  | { type: 'OPEN_DASHBOARD' }
-  | { type: 'OPEN_SIDE_PANEL'; tabId?: number };
+type ControlMessage = { type: 'OPEN_DASHBOARD' } | { type: 'OPEN_SIDE_PANEL'; tabId?: number };
 
 // Singleton promise to prevent race conditions when multiple messages arrive simultaneously
 let youTubeTabPromise: Promise<chrome.tabs.Tab> | null = null;
 const sidePanelApi = (chrome as any).sidePanel;
+const sidebarActionApi = (chrome as any).sidebarAction;
 const SIDE_PANEL_PATH = 'dashboard.html?surface=sidepanel';
 
 async function notifyDashboardFocusTarget(surface: 'sidepanel' | 'dashboard'): Promise<void> {
@@ -47,6 +46,23 @@ async function notifyDashboardFocusTarget(surface: 'sidepanel' | 'dashboard'): P
   } catch {
     // No receiver yet is fine; dashboard may not be open.
   }
+}
+
+async function openSidePanel(tabId: number): Promise<void> {
+  if (sidePanelApi) {
+    await sidePanelApi.setOptions({
+      tabId,
+      path: SIDE_PANEL_PATH,
+      enabled: true,
+    });
+    await sidePanelApi.open({ tabId });
+  } else if (sidebarActionApi) {
+    await sidebarActionApi.open();
+  } else {
+    throw new Error('Side panel API unavailable in this browser.');
+  }
+
+  await notifyDashboardFocusTarget('sidepanel');
 }
 
 const relayableMessageTypes = new Set<string>([
@@ -90,8 +106,8 @@ function isRelayableMessage(message: unknown): message is MessageType {
 function isTrustedExtensionPage(sender: chrome.runtime.MessageSender): boolean {
   if (sender.id !== chrome.runtime.id || !sender.url) return false;
 
-  const allowedPaths = ['dashboard.html', 'popup.html', 'options.html'];
-  return allowedPaths.some(path => sender.url!.startsWith(chrome.runtime.getURL(path)));
+  const allowedPaths = ['dashboard.html', 'options.html'];
+  return allowedPaths.some((path) => sender.url!.startsWith(chrome.runtime.getURL(path)));
 }
 
 // Find an existing YouTube tab or create one
@@ -111,7 +127,9 @@ async function getYouTubeTab(): Promise<chrome.tabs.Tab> {
 
 async function getYouTubeTabImpl(): Promise<chrome.tabs.Tab> {
   // First, try to find an existing YouTube tab
-  const tabs = await chrome.tabs.query({ url: ['https://www.youtube.com/*', 'https://youtube.com/*'] });
+  const tabs = await chrome.tabs.query({
+    url: ['https://www.youtube.com/*', 'https://youtube.com/*'],
+  });
 
   if (tabs.length > 0) {
     return tabs[0];
@@ -141,7 +159,7 @@ async function getYouTubeTabImpl(): Promise<chrome.tabs.Tab> {
   });
 
   // Additional delay to ensure content script is loaded
-  await new Promise(resolve => setTimeout(resolve, 1000));
+  await new Promise((resolve) => setTimeout(resolve, 1000));
 
   return newTab;
 }
@@ -173,7 +191,7 @@ async function sendToContentScript(message: MessageType, retryCount = 0): Promis
     }
 
     // Wait and retry
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 500));
     return sendToContentScript(message, retryCount + 1);
   }
 }
@@ -193,31 +211,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
 
-    const openSidePanel = async () => {
+    const handleOpenSidePanel = async () => {
       try {
-        if (!sidePanelApi) {
-          sendResponse({ success: false, error: 'Side panel API unavailable in this browser.' });
-          return;
-        }
         const tabId = message.tabId ?? sender.tab?.id;
         if (!tabId) {
           sendResponse({ success: false, error: 'No tab id for side panel.' });
           return;
         }
-        await sidePanelApi.setOptions({
-          tabId,
-          path: SIDE_PANEL_PATH,
-          enabled: true,
-        });
-        await sidePanelApi.open({ tabId });
-        await notifyDashboardFocusTarget('sidepanel');
+        await openSidePanel(tabId);
         sendResponse({ success: true });
       } catch (error: any) {
         sendResponse({ success: false, error: error?.message || String(error) });
       }
     };
 
-    openSidePanel();
+    handleOpenSidePanel();
     return true;
   }
 
@@ -264,16 +272,9 @@ chrome.commands.onCommand.addListener(async (command) => {
   if (command === 'toggle-side-panel') {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) return;
-    if (!sidePanelApi) return;
 
     try {
-      await sidePanelApi.setOptions({
-        tabId: tab.id,
-        path: SIDE_PANEL_PATH,
-        enabled: true,
-      });
-      await sidePanelApi.open({ tabId: tab.id });
-      await notifyDashboardFocusTarget('sidepanel');
+      await openSidePanel(tab.id);
     } catch (error) {
       console.warn('[NuTube] Failed to open side panel:', error);
     }

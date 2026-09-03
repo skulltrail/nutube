@@ -3,6 +3,7 @@ const DEFAULT_SETTINGS = {
   operationConcurrency: 4,
   operationRetries: 2,
   fuzzyThreshold: 0.45,
+  watchedThreshold: 70,
   keymap: {
     delete: 'x',
     move: 'm',
@@ -26,6 +27,7 @@ function readForm() {
   const operationConcurrency = clamp(parseInt(document.getElementById('operation-concurrency').value || '4', 10), 1, 8);
   const operationRetries = clamp(parseInt(document.getElementById('operation-retries').value || '2', 10), 0, 5);
   const fuzzyThreshold = clamp(parseFloat(document.getElementById('fuzzy-threshold').value || '0.45'), 0.1, 0.95);
+  const watchedThreshold = clamp(parseInt(document.getElementById('watched-threshold').value || '70', 10), 1, 100);
 
   const keymapRaw = document.getElementById('keymap-json').value.trim();
   let keymap = { ...DEFAULT_SETTINGS.keymap };
@@ -44,6 +46,7 @@ function readForm() {
     operationConcurrency,
     operationRetries,
     fuzzyThreshold,
+    watchedThreshold,
     keymap,
   };
 }
@@ -53,6 +56,7 @@ function applyForm(settings) {
   document.getElementById('operation-concurrency').value = String(settings.operationConcurrency);
   document.getElementById('operation-retries').value = String(settings.operationRetries);
   document.getElementById('fuzzy-threshold').value = String(settings.fuzzyThreshold);
+  document.getElementById('watched-threshold').value = String(settings.watchedThreshold);
   document.getElementById('keymap-json').value = JSON.stringify(settings.keymap);
 }
 
