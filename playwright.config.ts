@@ -1,10 +1,9 @@
-import { defineConfig, devices } from '@playwright/test';
+import { defineConfig } from '@playwright/test';
 
 /**
  * Playwright configuration for Chrome Extension E2E testing.
  *
- * Note: Chrome extensions require a persistent context and cannot use
- * headless mode. Tests launch Chrome with the extension loaded.
+ * Tests use a persistent, isolated Chromium profile with the extension loaded.
  */
 export default defineConfig({
   testDir: './e2e',
@@ -12,7 +11,7 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
   workers: 1, // Single worker for extension testing
-  reporter: process.env.CI ? 'github' : 'html',
+  reporter: process.env.CI ? 'github' : 'list',
   timeout: 60000, // Extension loading can take time
 
   use: {

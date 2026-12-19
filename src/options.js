@@ -11,53 +11,52 @@ const DEFAULT_SETTINGS = {
   },
 };
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
+function field(id) {
+  const element = document.getElementById(id);
+  if (element instanceof HTMLInputElement || element instanceof HTMLSelectElement) return element;
+  throw new Error(`Missing settings field: ${id}`);
 }
 
 function setStatus(message, error = false) {
   const status = document.getElementById('status');
   if (!status) return;
   status.textContent = message;
-  status.style.color = error ? '#ff8b8b' : '#a3a3aa';
+  status.classList.toggle('error', error);
 }
 
 function readForm() {
-  const defaultTab = document.getElementById('default-tab').value;
-  const operationConcurrency = clamp(parseInt(document.getElementById('operation-concurrency').value || '4', 10), 1, 8);
-  const operationRetries = clamp(parseInt(document.getElementById('operation-retries').value || '2', 10), 0, 5);
-  const fuzzyThreshold = clamp(parseFloat(document.getElementById('fuzzy-threshold').value || '0.45'), 0.1, 0.95);
-  const watchedThreshold = clamp(parseInt(document.getElementById('watched-threshold').value || '70', 10), 1, 100);
-
-  const keymapRaw = document.getElementById('keymap-json').value.trim();
-  let keymap = { ...DEFAULT_SETTINGS.keymap };
-  if (keymapRaw) {
-    const parsed = JSON.parse(keymapRaw);
-    if (parsed && typeof parsed === 'object') {
-      keymap = {
-        ...keymap,
-        ...parsed,
-      };
-    }
+  const parsed = JSON.parse(field('keymap-json').value.trim() || '{}');
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+    throw new Error('Key mapping must be a JSON object.');
   }
-
+  if (Object.keys(parsed).some(action => !Object.hasOwn(DEFAULT_SETTINGS.keymap, action))) {
+    throw new Error('Supported shortcut names are delete, move and refresh.');
+  }
+  const keymap = { ...DEFAULT_SETTINGS.keymap, ...parsed };
+  const keys = Object.values(keymap);
+  if (keys.some(key => typeof key !== 'string' || key.trim().length !== 1 || key.length !== 1)) {
+    throw new Error('Each shortcut must be a single non-space character.');
+  }
+  if (new Set(keys.map(key => key.toLowerCase())).size !== keys.length) {
+    throw new Error('Use a different key for each shortcut.');
+  }
   return {
-    defaultTab,
-    operationConcurrency,
-    operationRetries,
-    fuzzyThreshold,
-    watchedThreshold,
+    defaultTab: field('default-tab').value,
+    operationConcurrency: Number(field('operation-concurrency').value),
+    operationRetries: Number(field('operation-retries').value),
+    fuzzyThreshold: Number(field('fuzzy-threshold').value),
+    watchedThreshold: Number(field('watched-threshold').value),
     keymap,
   };
 }
 
 function applyForm(settings) {
-  document.getElementById('default-tab').value = settings.defaultTab;
-  document.getElementById('operation-concurrency').value = String(settings.operationConcurrency);
-  document.getElementById('operation-retries').value = String(settings.operationRetries);
-  document.getElementById('fuzzy-threshold').value = String(settings.fuzzyThreshold);
-  document.getElementById('watched-threshold').value = String(settings.watchedThreshold);
-  document.getElementById('keymap-json').value = JSON.stringify(settings.keymap);
+  field('default-tab').value = settings.defaultTab;
+  field('operation-concurrency').value = String(settings.operationConcurrency);
+  field('operation-retries').value = String(settings.operationRetries);
+  field('fuzzy-threshold').value = String(settings.fuzzyThreshold);
+  field('watched-threshold').value = String(settings.watchedThreshold);
+  field('keymap-json').value = JSON.stringify(settings.keymap);
 }
 
 async function loadSettings() {
@@ -73,23 +72,33 @@ async function loadSettings() {
   applyForm(settings);
 }
 
-async function saveSettings() {
+async function saveSettings(event) {
+  event.preventDefault();
+  let settings;
   try {
-    const settings = readForm();
-    await chrome.storage.local.set({ nutubeSettings: settings });
-    setStatus('Saved. Changes apply on next dashboard interaction.');
+    settings = readForm();
   } catch (error) {
-    setStatus('Invalid JSON in key mapping.', true);
+    setStatus(error instanceof SyntaxError ? 'Invalid JSON in key mapping.' : error.message, true);
+    field('keymap-json').focus();
+    return;
+  }
+  try {
+    await chrome.storage.local.set({ nutubeSettings: settings });
+    setStatus('Saved. Reload open dashboards to apply changes.');
+  } catch {
+    setStatus('Could not save settings. Try again.', true);
   }
 }
 
 async function resetDefaults() {
-  applyForm(DEFAULT_SETTINGS);
   await chrome.storage.local.set({ nutubeSettings: DEFAULT_SETTINGS });
+  applyForm(DEFAULT_SETTINGS);
   setStatus('Defaults restored.');
 }
 
-document.getElementById('save')?.addEventListener('click', saveSettings);
-document.getElementById('reset')?.addEventListener('click', resetDefaults);
+document.getElementById('settings').addEventListener('submit', saveSettings);
+document.getElementById('reset').addEventListener('click', () => {
+  resetDefaults().catch(() => setStatus('Could not restore defaults. Try again.', true));
+});
 
 loadSettings().catch(() => setStatus('Failed to load settings.', true));

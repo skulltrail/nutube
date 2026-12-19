@@ -6,11 +6,11 @@
  *
  * Note: Chrome extension testing requires:
  * 1. A built extension in the dist/ folder
- * 2. Chromium browser (not headless - extensions don't work headless)
+ * 2. Playwright Chromium with the modern headless implementation
  * 3. Persistent browser context with extension loaded
  */
 
-import { test, expect, chromium, BrowserContext, Page } from '@playwright/test';
+import { test, expect, chromium, BrowserContext } from '@playwright/test';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -33,43 +33,41 @@ test.describe('NuTube Extension', () => {
       throw new Error('Extension not built. Run "npm run build" before running E2E tests.');
     }
 
-    // Launch browser with extension loaded
-    // Note: Extensions don't work in headless mode
     context = await chromium.launchPersistentContext('', {
-      headless: false,
+      channel: 'chromium',
+      headless: true,
       args: [
         `--disable-extensions-except=${EXTENSION_PATH}`,
         `--load-extension=${EXTENSION_PATH}`,
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
       ],
     });
 
-    // Wait for extension to load and get its ID
-    // The extension ID can be found from the service worker URL
-    let serviceWorkerTarget: Page | undefined;
-    const maxAttempts = 10;
-
-    for (let i = 0; i < maxAttempts; i++) {
-      // Look for background service worker
-      const pages = context.serviceWorkers();
-      const extensionWorker = pages.find((w) => w.url().startsWith('chrome-extension://'));
-
-      if (extensionWorker) {
-        const url = extensionWorker.url();
-        const match = url.match(/chrome-extension:\/\/([^/]+)/);
-        if (match) {
-          extensionId = match[1];
-          break;
-        }
-      }
-
-      await new Promise((r) => setTimeout(r, 500));
-    }
-
-    if (!extensionId) {
-      throw new Error('Could not find extension ID. Extension may not have loaded.');
-    }
+    await context.route(/^https?:/, route => route.abort());
+    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+    extensionId = new URL(worker.url()).hostname;
+    await context.addInitScript(() => {
+      if (location.protocol !== 'chrome-extension:' || location.search === '?relay') return;
+      const videos = [
+        { id: 'first', setVideoId: 'a', title: 'A "quoted" title & <more>', channel: 'Studio', duration: '1:23', progressPercent: 76 },
+        { id: 'second', setVideoId: 'b', title: 'Café recordings', channel: 'Live', duration: '3:45' },
+      ];
+      Object.defineProperty(chrome.runtime, 'sendMessage', {
+        value: (message: { type: string; target?: string[] }, respond: (result: object) => void) => {
+          if (message.type === 'SAVE_ORDER') {
+            if (message.target?.join() !== 'b,a') return respond({ success: false });
+            videos.reverse();
+          }
+          const data: Record<string, object[]> = {
+            GET_ORDER: videos,
+            SAVE_ORDER: videos,
+            GET_WATCH_LATER: videos,
+            GET_PLAYLISTS: [{ id: 'one', title: 'A "playlist"', videoCount: 3, access: 'owned' }],
+            GET_CHANNELS: [{ id: 'two', name: 'A "channel"', subscriberCount: '100' }],
+          };
+          respond({ success: true, data: data[message.type] ?? [] });
+        },
+      });
+    });
   });
 
   test.afterAll(async () => {
@@ -84,7 +82,7 @@ test.describe('NuTube Extension', () => {
     expect(manifest.name).toBe('NuTube');
     expect(manifest.version).toBeDefined();
     expect(manifest.permissions).toContain('storage');
-    expect(manifest.permissions).toContain('cookies');
+    expect(manifest.permissions).not.toContain('cookies');
     expect(manifest.permissions).toContain('tabs');
   });
 
@@ -107,30 +105,156 @@ test.describe('NuTube Extension', () => {
     await page.close();
   });
 
-  test('dashboard has keyboard navigation elements', async () => {
+  test('quoted titles survive rendering as both a tooltip and text', async () => {
     const dashboardUrl = `chrome-extension://${extensionId}/dashboard.html`;
     const page = await context.newPage();
 
     await page.goto(dashboardUrl);
-    await page.waitForLoadState('domcontentloaded');
-
-    // Wait for the dashboard to initialize
-    await page.waitForTimeout(1000);
-
-    // Check for main container element
-    const container = page.locator('#container, .container, [data-testid="container"]');
-    const hasContainer = (await container.count()) > 0;
-
-    // Check for video list or loading state
-    const videoList = page.locator(
-      '#video-list, .video-list, [data-testid="video-list"], .loading, #loading',
-    );
-    const hasVideoList = (await videoList.count()) > 0;
-
-    // At least one of these should exist
-    expect(hasContainer || hasVideoList).toBe(true);
+    const title = page.locator('.video-title').first();
+    await expect(title).toHaveText('A "quoted" title & <more>');
+    await expect(title).toHaveAttribute('title', 'A "quoted" title & <more>');
+    await expect(page.locator('.video-progress')).toHaveAttribute('style', /width: 76%/);
+    await expect(page.locator('#playlists-count')).toHaveText('1');
+    await page.keyboard.press('m');
+    await expect(page.locator('.modal-playlist.focused .playlist-name')).toHaveText('A "playlist"');
+    await page.keyboard.press('Escape');
+    await page.locator('#tab-channels').click();
+    await expect(page.locator('.channel-name')).toHaveAttribute('title', 'A "channel"');
+    await page.locator('#tab-playlists').click();
+    await expect(page.locator('.playlist-title')).toHaveText('A "playlist"');
 
     await page.close();
+  });
+
+  test('organizer previews locally and saves only a valid, current plan', async () => {
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
+    const first = page.locator('.video-title').first();
+    await expect(first).toContainText('quoted');
+    await page.keyboard.press('Shift+O');
+    const modal = page.getByRole('dialog', { name: 'Organize Watch Later' });
+    const input = modal.getByLabel('Moves');
+    const preview = modal.getByRole('button', { name: 'Preview' });
+    const apply = modal.getByRole('button', { name: 'Apply order' });
+    await expect(modal.getByRole('listitem')).toHaveCount(2);
+    await expect(modal.getByRole('listitem').last()).toContainText('Café recordings');
+    await input.pressSequentially('2 before 3');
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('outside');
+    await expect(apply).toBeDisabled();
+    await input.fill('2 before 1');
+    await preview.click();
+    await expect(modal.getByLabel('Preview queue')).toHaveText(/^2 .*Café/);
+    await expect(first).toContainText('quoted');
+    await input.fill('2 after 1');
+    await expect(apply).toBeDisabled();
+    await preview.click();
+    await expect(modal).toContainText('No changes');
+    await input.fill('2 before 1');
+    await preview.click();
+    await apply.click();
+    await expect(modal).toContainText('Verified all 2 videos');
+    await expect(apply).toBeDisabled();
+    await expect(first).toHaveText('Café recordings');
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+    await page.close();
+  });
+
+  test('typing in the playlist name dialog cannot trigger list shortcuts', async () => {
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
+    await expect(page.locator('.video-item')).toHaveCount(2);
+    await page.locator('#tab-playlists').click();
+    await expect(page.locator('.playlist-title')).toHaveCount(1);
+    await page.keyboard.press('Shift+R');
+    const name = page.locator('#nutube-input-dialog-value');
+    await expect(name).toHaveValue('A "playlist"');
+    await page.keyboard.type('new mix / test');
+    await expect(name).toHaveValue('new mix / test');
+    await page.keyboard.press('Escape');
+    await expect(name).toHaveCount(0);
+    await page.close();
+  });
+
+  test('opens saved playlists and unsaves them through the real extension relay', async () => {
+    const youtube = await context.newPage();
+    const writes: object[] = [];
+    await youtube.route('https://www.youtube.com/**', route => {
+      const request = route.request();
+      if (request.isNavigationRequest()) return route.fulfill({
+        contentType: 'text/html', body: '<html lang="en"></html>', headers: { 'Set-Cookie': 'SAPISID=test; Secure' },
+      });
+      const endpoint = new URL(request.url()).pathname.replace('/youtubei/v1/', '');
+      const body = request.postDataJSON() ?? {};
+      delete body.context;
+      if (endpoint === 'guide') return route.fulfill({ json: {} });
+      if (endpoint !== 'browse') {
+        writes.push({ endpoint, ...body });
+        return route.fulfill({ json: writes.length === 1 ? { error: { code: 403 } } : {} });
+      }
+      if (body.browseId === 'FElibrary') return route.fulfill({ json: { contents: [
+        { playlistRenderer: { playlistId: 'mine', title: { simpleText: 'My list' } } },
+        { lockupViewModel: { contentId: 'theirs', contentType: 'LOCKUP_CONTENT_TYPE_PLAYLIST',
+          metadata: { lockupMetadataViewModel: { title: { content: 'Saved list' } } } } },
+      ] } });
+      if (body.browseId === 'VLtheirs') return route.fulfill({ json: {
+        header: { playlistHeaderRenderer: { isEditable: false } },
+        contents: { twoColumnBrowseResultsRenderer: { tabs: [{ tabRenderer: { content: {
+          sectionListRenderer: { contents: [{ itemSectionRenderer: { targetId: 'theirs', contents: [
+            { lockupViewModel: { contentId: 'episode', contentType: 'LOCKUP_CONTENT_TYPE_VIDEO',
+              metadata: { lockupMetadataViewModel: { title: { content: 'Episode one' } } } } },
+          ] } }] },
+        } } }] } },
+      } });
+      return route.fulfill({ json: { header: { playlistHeaderRenderer: {
+        isEditable: true, numVideosText: { simpleText: '0' },
+      } } } });
+    });
+    await youtube.goto('https://www.youtube.com/');
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html?relay`);
+    await expect(page.locator('#playlists-count')).toHaveText('2');
+    await page.locator('#tab-playlists').click();
+    const saved = page.locator('.playlist-title', { hasText: 'Saved list' });
+    await expect(saved).toBeVisible();
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('.playlist-browser-item.focused')).toContainText('Saved list');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.video-title')).toHaveText('Episode one');
+    await page.keyboard.press('Delete');
+    await expect(page.locator('.video-title')).toHaveText('Episode one');
+    await page.keyboard.press('Escape');
+    await saved.click();
+    await expect(page.locator('.video-title')).toHaveText('Episode one');
+    await page.keyboard.press('Escape');
+    await saved.click({ button: 'right' });
+    const menu = page.locator('#context-menu');
+    await expect(menu).not.toContainText(/Delete|Rename/);
+    await expect(page.locator('#shortcuts-list')).toContainText('Remove from Library');
+    await menu.getByText('Remove from Library').click();
+    await expect(page.locator('#confirm-title')).toHaveText('Remove from Library');
+    await page.locator('#confirm-cancel').click();
+    expect(writes).toEqual([]);
+    await page.keyboard.press('Delete');
+    await page.locator('#confirm-ok').click();
+    await expect(page.getByText('Failed to remove playlist from library')).toBeVisible();
+    await expect(saved).toBeVisible();
+    await page.keyboard.press('Delete');
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('.playlist-title')).toHaveText(['My list']);
+    await expect(page.locator('#playlists-count')).toHaveText('1');
+    await page.keyboard.press('Delete');
+    await expect(page.locator('#confirm-title')).toHaveText('Delete Playlist');
+    await page.locator('#confirm-ok').click();
+    await expect(page.locator('#playlists-count')).toHaveText('0');
+    expect(writes).toEqual([
+      { endpoint: 'like/removelike', target: { playlistId: 'theirs' } },
+      { endpoint: 'like/removelike', target: { playlistId: 'theirs' } },
+      { endpoint: 'playlist/delete', playlistId: 'mine' },
+    ]);
+    await page.close();
+    await youtube.close();
   });
 
   test('required extension files exist', async () => {
@@ -192,27 +316,59 @@ test.describe('NuTube Extension', () => {
     expect(content).toContain('sendResponse');
   });
 
-  test('dashboard keyboard shortcuts are set up', async () => {
+  test('keyboard search filters accents, reports no matches and clears with Escape', async () => {
     const dashboardUrl = `chrome-extension://${extensionId}/dashboard.html`;
     const page = await context.newPage();
 
     await page.goto(dashboardUrl);
-    await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(1000);
+    const rows = page.locator('.video-item');
+    await expect(rows).toHaveCount(2);
+    await page.keyboard.press('/');
+    const search = page.getByRole('searchbox');
+    await expect(search).toBeFocused();
+    await search.fill('cafe');
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('Café recordings');
+    await search.fill('zzzzzz');
+    await expect(page.getByText('No matches', { exact: false })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(rows).toHaveCount(2);
+    await page.close();
+  });
 
-    // Check that keyboard event listeners are attached
-    const hasKeyboardHandlers = await page.evaluate(() => {
-      // Check if the page has keyboard event listeners
-      // This is a basic check - in a real test you'd simulate keypresses
-      return (
-        typeof document.onkeydown === 'function' ||
-        typeof document.onkeyup === 'function' ||
-        document.addEventListener !== undefined
-      );
-    });
+  test('side panel help fits a narrow viewport and restores keyboard focus', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html?surface=sidepanel`);
+    await expect(page.locator('.video-item')).toHaveCount(2);
+    const help = page.getByRole('button', { name: 'Keyboard shortcuts' });
+    await help.click({ timeout: 3000 });
+    const dialog = page.getByRole('dialog', { name: /Keyboard Shortcuts/ });
+    await expect(dialog).toBeVisible();
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.clientHeight <= innerHeight)).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(help).toBeFocused();
+    await page.close();
+  });
 
-    expect(hasKeyboardHandlers).toBe(true);
-
+  test('settings reject invalid key mappings and persist valid edits', async () => {
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/options.html`);
+    const keys = page.getByLabel('Key mapping', { exact: false });
+    await expect(keys).toHaveValue(/delete/);
+    await keys.fill('[]');
+    await page.locator('#save').click();
+    await expect(page.getByRole('status')).toContainText('JSON object');
+    await keys.fill('{"refresh":";"}');
+    await page.locator('#save').click();
+    await expect(page.getByRole('status')).toContainText('Saved');
+    await page.reload();
+    await expect(keys).toHaveValue(/"refresh":";"/);
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
+    await expect(page.locator('[data-shortcut-action="refresh"] .key')).toHaveText(';');
+    await page.keyboard.press('?');
+    await expect(page.locator('#help-modal .shortcut').filter({ hasText: 'Refresh' }).locator('.key')).toHaveText(';');
     await page.close();
   });
 });
@@ -234,7 +390,7 @@ test.describe('Extension Manifest Validation', () => {
 
     // Check for expected permissions
     const permissions = manifest.permissions || [];
-    const expectedPermissions = ['storage', 'cookies', 'tabs', 'scripting'];
+    const expectedPermissions = ['storage', 'tabs', 'scripting'];
 
     for (const perm of expectedPermissions) {
       expect(permissions).toContain(perm);

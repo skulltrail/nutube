@@ -1,283 +1,160 @@
-// Unit tests for background service worker functionality
-// Tests message routing and tab management logic
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mockChrome, mockTabs, mockRuntime } from './setup';
+const id = 'nutube';
+const getURL = (path: string) => `chrome-extension://${id}/${path}`;
+const sender = { id, url: getURL('dashboard.html?surface=sidepanel') };
+const message = { type: 'GET_PLAYLISTS' };
+const tabs = {
+  query: vi.fn(), create: vi.fn(), get: vi.fn(), sendMessage: vi.fn(),
+  onUpdated: { addListener: vi.fn(), removeListener: vi.fn() },
+};
+const executeScript = vi.fn();
+const onMessage = vi.fn();
+const onClicked = vi.fn();
+const onCommand = vi.fn();
+const sidePanel = { setOptions: vi.fn(), open: vi.fn() };
+const notify = vi.fn();
 
-// Message types (matching background.ts)
-type MessageType =
-  | { type: 'GET_WATCH_LATER' }
-  | { type: 'GET_SUBSCRIPTIONS' }
-  | { type: 'GET_MORE_SUBSCRIPTIONS' }
-  | { type: 'GET_PLAYLISTS' }
-  | { type: 'REMOVE_FROM_WATCH_LATER'; videoId: string; setVideoId: string }
-  | { type: 'ADD_TO_PLAYLIST'; videoId: string; playlistId: string }
-  | { type: 'ADD_TO_WATCH_LATER'; videoId: string }
-  | { type: 'MOVE_TO_TOP'; setVideoId: string; firstSetVideoId?: string }
-  | { type: 'MOVE_TO_BOTTOM'; setVideoId: string; lastSetVideoId?: string }
-  | { type: 'MOVE_TO_PLAYLIST'; videoId: string; setVideoId: string; playlistId: string }
-  | { type: 'GET_CHANNELS' }
-  | { type: 'GET_MORE_CHANNELS' }
-  | { type: 'UNSUBSCRIBE'; channelId: string }
-  | { type: 'GET_CHANNEL_SUGGESTIONS'; channelId: string };
-
-// Re-implementation of getYouTubeTab for testing
-async function getYouTubeTab(): Promise<chrome.tabs.Tab> {
-  const tabs = await chrome.tabs.query({ url: ['https://www.youtube.com/*', 'https://youtube.com/*'] });
-
-  if (tabs.length > 0) {
-    return tabs[0];
-  }
-
-  const newTab = await chrome.tabs.create({
-    url: 'https://www.youtube.com',
-    active: false,
+beforeEach(async () => {
+  vi.resetModules();
+  vi.resetAllMocks();
+  vi.useFakeTimers();
+  vi.stubGlobal('chrome', {
+    tabs, sidePanel, scripting: { executeScript },
+    action: { onClicked: { addListener: onClicked } },
+    commands: { onCommand: { addListener: onCommand } },
+    runtime: { id, getURL, sendMessage: notify, onMessage: { addListener: onMessage } },
   });
+  await import('../src/background');
+  tabs.sendMessage.mockResolvedValue({ success: true, data: [] });
+});
 
-  // In real implementation, this would wait for tab to load
-  return newTab;
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+function dispatch(payload: object = message, from: chrome.runtime.MessageSender = sender) {
+  const respond = vi.fn();
+  const pending = onMessage.mock.calls[0][0](payload, from, respond);
+  return { pending, respond };
 }
 
-// Re-implementation of sendToContentScript for testing
-async function sendToContentScript(message: MessageType, retryCount = 0): Promise<any> {
-  const tab = await getYouTubeTab();
+it('relays to the active ready tab instead of the first matching tab', async () => {
+  tabs.query.mockResolvedValue([
+    { id: 1, status: 'complete' }, { id: 2, active: true, status: 'complete' },
+  ]);
+  const { respond, pending } = dispatch();
+  expect(pending).toBe(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(tabs.sendMessage).toHaveBeenCalledWith(2, message);
+  expect(respond).toHaveBeenCalledWith({ success: true, data: [] });
+});
 
-  if (!tab.id) {
-    throw new Error('Could not get YouTube tab ID');
-  }
+it.each([{}, { id, url: getURL('dashboard.html.other') }, { id: 'other', url: sender.url },
+  { id, url: 'https://www.youtube.com/' }])('ignores data commands from %j', from => {
+  expect(dispatch(message, from).pending).toBe(false);
+  expect(tabs.query).not.toHaveBeenCalled();
+});
 
-  try {
-    const response = await chrome.tabs.sendMessage(tab.id, message);
-    return response;
-  } catch (error: any) {
-    if (retryCount >= 2) {
-      throw new Error(`Failed to communicate with YouTube tab after 3 attempts: ${error.message}`);
-    }
-
-    // Try injecting the content script
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        files: ['content.js'],
-      });
-    } catch {
-      // May already be injected, continue
-    }
-
-    // Retry with incremented count
-    return sendToContentScript(message, retryCount + 1);
-  }
-}
-
-// Helper to check if sender is from extension
-function isFromExtension(sender: { url?: string }): boolean {
-  return sender.url?.startsWith('chrome-extension://') ?? false;
-}
-
-describe('getYouTubeTab', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+it('reports unsupported commands without opening a tab', () => {
+  expect(dispatch({ type: 'UNKNOWN' }).respond).toHaveBeenCalledWith({
+    success: false, error: 'Unsupported message type',
   });
+  expect(tabs.query).not.toHaveBeenCalled();
+});
 
-  it('should return existing YouTube tab if found', async () => {
-    const existingTab: chrome.tabs.Tab = {
-      id: 123,
-      index: 0,
-      windowId: 1,
-      url: 'https://www.youtube.com/watch?v=test',
-      active: true,
-      pinned: false,
-      highlighted: false,
-      incognito: false,
-      selected: false,
-      discarded: false,
-      autoDiscardable: true,
-      groupId: -1,
-    };
+it('shares one new tab and handles completion before listener registration', async () => {
+  tabs.query.mockResolvedValue([]);
+  tabs.create.mockResolvedValue({ id: 4, status: 'loading' });
+  tabs.get.mockResolvedValue({ id: 4, status: 'complete' });
+  const first = dispatch();
+  const second = dispatch();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(tabs.create).toHaveBeenCalledTimes(1);
+  expect(first.respond).toHaveBeenCalledOnce();
+  expect(second.respond).toHaveBeenCalledOnce();
+  expect(tabs.onUpdated.removeListener).toHaveBeenCalledWith(tabs.onUpdated.addListener.mock.calls[0][0]);
+  expect(vi.getTimerCount()).toBe(0);
+});
 
-    mockTabs.query.mockResolvedValue([existingTab]);
+it('waits for the chosen loading tab, ignoring unrelated updates', async () => {
+  tabs.query.mockResolvedValue([{ id: 8, status: 'loading' }]);
+  tabs.get.mockResolvedValue({ id: 8, status: 'loading' });
+  const { respond } = dispatch();
+  await vi.advanceTimersByTimeAsync(0);
+  const update = tabs.onUpdated.addListener.mock.calls[0][0];
+  update(7, { status: 'complete' });
+  expect(respond).not.toHaveBeenCalled();
+  update(8, { status: 'complete' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(tabs.sendMessage).toHaveBeenCalledWith(8, message);
+  expect(tabs.onUpdated.removeListener).toHaveBeenCalledWith(update);
+  expect(vi.getTimerCount()).toBe(0);
+});
 
-    const tab = await getYouTubeTab();
+it('releases the listener and returns an explicit load timeout', async () => {
+  tabs.query.mockResolvedValue([]);
+  tabs.create.mockResolvedValue({ id: 4, status: 'loading' });
+  tabs.get.mockResolvedValue({ id: 4, status: 'loading' });
+  const { respond } = dispatch();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(respond).toHaveBeenCalledWith({ success: false, error: 'Timeout waiting for YouTube tab to load' });
+  expect(tabs.onUpdated.removeListener).toHaveBeenCalledOnce();
+});
 
-    expect(mockTabs.query).toHaveBeenCalledWith({
-      url: ['https://www.youtube.com/*', 'https://youtube.com/*'],
-    });
-    expect(tab).toBe(existingTab);
-    expect(mockTabs.create).not.toHaveBeenCalled();
-  });
+it('reports an unusable tab instead of sending to it', async () => {
+  tabs.query.mockResolvedValue([{ status: 'complete' }]);
+  const { respond } = dispatch();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(respond).toHaveBeenCalledWith({ success: false, error: 'Could not get YouTube tab ID' });
+});
 
-  it('should create new YouTube tab if none exists', async () => {
-    mockTabs.query.mockResolvedValue([]);
-
-    const newTab: chrome.tabs.Tab = {
-      id: 456,
-      index: 0,
-      windowId: 1,
-      url: 'https://www.youtube.com',
-      active: false,
-      pinned: false,
-      highlighted: false,
-      incognito: false,
-      selected: false,
-      discarded: false,
-      autoDiscardable: true,
-      groupId: -1,
-    };
-
-    mockTabs.create.mockResolvedValue(newTab);
-
-    const tab = await getYouTubeTab();
-
-    expect(mockTabs.create).toHaveBeenCalledWith({
-      url: 'https://www.youtube.com',
-      active: false,
-    });
-    expect(tab).toBe(newTab);
+it('stops after three failed deliveries', async () => {
+  tabs.query.mockResolvedValue([{ id: 5, status: 'complete' }]);
+  tabs.sendMessage.mockRejectedValue(new Error('offline'));
+  const { respond } = dispatch();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(executeScript).toHaveBeenCalledTimes(2);
+  expect(respond).toHaveBeenCalledWith({
+    success: false, error: 'Failed to communicate with YouTube tab after 3 attempts: offline',
   });
 });
 
-describe('sendToContentScript', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+it('opens the dashboard from the toolbar and keyboard', async () => {
+  onClicked.mock.calls[0][0]();
+  await onCommand.mock.calls[0][0]('open-dashboard');
+  expect(tabs.create).toHaveBeenCalledTimes(2);
+  expect(tabs.create).toHaveBeenCalledWith({ url: getURL('dashboard.html') });
+  expect(notify).toHaveBeenCalledWith({ type: 'FOCUS_NUTUBE_UI', surface: 'dashboard' });
+});
+
+it('only accepts internal control messages and requires a tab for the panel', () => {
+  expect(dispatch({ type: 'OPEN_DASHBOARD' }, {}).respond).toHaveBeenCalledWith({
+    success: false, error: 'Untrusted sender.',
   });
-
-  it('should send message to content script successfully', async () => {
-    const mockTab: chrome.tabs.Tab = {
-      id: 123,
-      index: 0,
-      windowId: 1,
-      active: true,
-      pinned: false,
-      highlighted: false,
-      incognito: false,
-      selected: false,
-      discarded: false,
-      autoDiscardable: true,
-      groupId: -1,
-    };
-
-    mockTabs.query.mockResolvedValue([mockTab]);
-    mockTabs.sendMessage.mockResolvedValue({ success: true, data: [] });
-
-    const message: MessageType = { type: 'GET_WATCH_LATER' };
-    const response = await sendToContentScript(message);
-
-    expect(mockTabs.sendMessage).toHaveBeenCalledWith(123, message);
-    expect(response).toEqual({ success: true, data: [] });
-  });
-
-  it('should throw error when tab has no ID', async () => {
-    const mockTab: chrome.tabs.Tab = {
-      // No id property
-      index: 0,
-      windowId: 1,
-      active: true,
-      pinned: false,
-      highlighted: false,
-      incognito: false,
-      selected: false,
-      discarded: false,
-      autoDiscardable: true,
-      groupId: -1,
-    };
-
-    mockTabs.query.mockResolvedValue([mockTab]);
-
-    await expect(sendToContentScript({ type: 'GET_WATCH_LATER' })).rejects.toThrow(
-      'Could not get YouTube tab ID'
-    );
-  });
-
-  it('should retry on failure up to 3 times', async () => {
-    const mockTab: chrome.tabs.Tab = {
-      id: 123,
-      index: 0,
-      windowId: 1,
-      active: true,
-      pinned: false,
-      highlighted: false,
-      incognito: false,
-      selected: false,
-      discarded: false,
-      autoDiscardable: true,
-      groupId: -1,
-    };
-
-    mockTabs.query.mockResolvedValue([mockTab]);
-    mockTabs.sendMessage.mockRejectedValue(new Error('Connection failed'));
-
-    await expect(sendToContentScript({ type: 'GET_WATCH_LATER' })).rejects.toThrow(
-      'Failed to communicate with YouTube tab after 3 attempts'
-    );
-
-    // Should have attempted 3 times (initial + 2 retries)
-    expect(mockTabs.sendMessage).toHaveBeenCalledTimes(3);
+  expect(dispatch({ type: 'OPEN_DASHBOARD' }, { id }).respond).toHaveBeenCalledWith({ success: true });
+  expect(dispatch({ type: 'OPEN_SIDE_PANEL' }).respond).toHaveBeenCalledWith({
+    success: false, error: 'No tab id for side panel.',
   });
 });
 
-describe('isFromExtension', () => {
-  it('should return true for chrome-extension:// URLs', () => {
-    expect(isFromExtension({ url: 'chrome-extension://abc123/dashboard.html' })).toBe(true);
-    expect(isFromExtension({ url: 'chrome-extension://xyz789/popup.html' })).toBe(true);
-  });
-
-  it('should return false for non-extension URLs', () => {
-    expect(isFromExtension({ url: 'https://www.youtube.com' })).toBe(false);
-    expect(isFromExtension({ url: 'http://example.com' })).toBe(false);
-    expect(isFromExtension({ url: 'file:///local/file.html' })).toBe(false);
-  });
-
-  it('should return false when URL is undefined', () => {
-    expect(isFromExtension({})).toBe(false);
-    expect(isFromExtension({ url: undefined })).toBe(false);
-  });
+it('opens the panel on the requested tab and notifies the UI', async () => {
+  const { respond } = dispatch({ type: 'OPEN_SIDE_PANEL', tabId: 12 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sidePanel.open).toHaveBeenCalledWith({ tabId: 12 });
+  expect(notify).toHaveBeenCalledWith({ type: 'FOCUS_NUTUBE_UI', surface: 'sidepanel' });
+  expect(respond).toHaveBeenCalledWith({ success: true });
 });
 
-describe('message types', () => {
-  it('should have proper structure for all message types', () => {
-    const messages: MessageType[] = [
-      { type: 'GET_WATCH_LATER' },
-      { type: 'GET_SUBSCRIPTIONS' },
-      { type: 'GET_MORE_SUBSCRIPTIONS' },
-      { type: 'GET_PLAYLISTS' },
-      { type: 'REMOVE_FROM_WATCH_LATER', videoId: 'vid123', setVideoId: 'set456' },
-      { type: 'ADD_TO_PLAYLIST', videoId: 'vid123', playlistId: 'pl789' },
-      { type: 'ADD_TO_WATCH_LATER', videoId: 'vid123' },
-      { type: 'MOVE_TO_TOP', setVideoId: 'set456' },
-      { type: 'MOVE_TO_TOP', setVideoId: 'set456', firstSetVideoId: 'first123' },
-      { type: 'MOVE_TO_BOTTOM', setVideoId: 'set456' },
-      { type: 'MOVE_TO_BOTTOM', setVideoId: 'set456', lastSetVideoId: 'last789' },
-      { type: 'MOVE_TO_PLAYLIST', videoId: 'vid123', setVideoId: 'set456', playlistId: 'pl789' },
-      { type: 'GET_CHANNELS' },
-      { type: 'GET_MORE_CHANNELS' },
-      { type: 'UNSUBSCRIBE', channelId: 'UC123' },
-      { type: 'GET_CHANNEL_SUGGESTIONS', channelId: 'UC123' },
-    ];
-
-    // Verify all messages are valid
-    for (const msg of messages) {
-      expect(msg.type).toBeDefined();
-      expect(typeof msg.type).toBe('string');
-    }
-  });
-});
-
-describe('Chrome API mock integration', () => {
-  it('should have mocked chrome.tabs API', () => {
-    expect(mockChrome.tabs).toBeDefined();
-    expect(mockChrome.tabs.query).toBeDefined();
-    expect(mockChrome.tabs.create).toBeDefined();
-    expect(mockChrome.tabs.sendMessage).toBeDefined();
-  });
-
-  it('should have mocked chrome.runtime API', () => {
-    expect(mockChrome.runtime).toBeDefined();
-    expect(mockChrome.runtime.onMessage).toBeDefined();
-    expect(mockChrome.runtime.getURL).toBeDefined();
-  });
-
-  it('should generate correct extension URLs', () => {
-    const url = mockChrome.runtime.getURL('dashboard.html');
-    expect(url).toBe('chrome-extension://mock-id/dashboard.html');
-  });
+it('blocks overlapping order saves and never replays an edit after losing the reply', async () => {
+  tabs.query.mockResolvedValue([{ id: 7, status: 'complete' }]);
+  tabs.sendMessage.mockRejectedValue(new Error('port closed'));
+  const first = dispatch({ type: 'SAVE_ORDER' });
+  const other = dispatch({ type: 'SAVE_ORDER' });
+  expect(other.respond).toHaveBeenCalledWith({ success: false, error: expect.stringMatching(/Already/) });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(first.respond).toHaveBeenCalledWith({ success: false, error: expect.stringMatching(/Lost/) });
+  expect(tabs.sendMessage).toHaveBeenCalledOnce();
+  expect(executeScript).not.toHaveBeenCalled();
 });

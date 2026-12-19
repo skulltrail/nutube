@@ -13,6 +13,7 @@
 #   make security   - npm security audit
 # =============================================================================
 
+SHELL := /bin/bash
 .PHONY: all ci ci-run ci-summary ci-quick ci-quick-run ci-quick-summary typecheck lint test build verify-build e2e security clean help
 
 # Default target
@@ -21,15 +22,19 @@ all: ci
 # =============================================================================
 # Full CI Pipeline (mirrors GitHub Actions)
 # =============================================================================
-ci:
-	@$(MAKE) ci-run 2>&1 | tee /tmp/nutube-ci.log; \
-	EXIT_CODE=$${PIPESTATUS[0]}; \
-	$(MAKE) ci-summary EXIT_CODE=$$EXIT_CODE; \
-	exit $$EXIT_CODE
+ci ci-quick:
+	@LOG=$$(mktemp "$${TMPDIR:-/tmp}/nutube.XXXXXXXX") || exit 1; \
+	export LOG; \
+	trap 'rm -f "$$LOG"' EXIT; \
+	set -o pipefail; \
+	$(MAKE) $@-run 2>&1 | tee "$$LOG"; \
+	result=$$?; \
+	$(MAKE) $@-summary EXIT_CODE=$$result; \
+	exit $$result
 
 # Internal target that runs the actual CI steps
 # Note: clean is run first to simulate fresh CI checkout (prevents stale artifact issues)
-ci-run: clean typecheck lint test build e2e
+ci-run: clean typecheck lint test security build e2e
 
 # Generate summary table from CI log
 ci-summary:
@@ -37,56 +42,55 @@ ci-summary:
 	@echo "┌───────────────────────────────────┬──────────┐"
 	@echo "│              Check                │  Result  │"
 	@echo "├───────────────────────────────────┼──────────┤"
-	@LOG=/tmp/nutube-ci.log; \
-	if grep -q "tsc --noEmit" $$LOG; then \
-		if grep -A1 "tsc --noEmit" $$LOG | grep -q "error\|Error" 2>/dev/null; then \
+	@if grep -q "tsc --noEmit" "$$LOG"; then \
+		if grep -A1 "tsc --noEmit" "$$LOG" | grep -q "error\|Error" 2>/dev/null; then \
 			printf "│ %-33s │ %-7s │\n" "TypeScript (tsc --noEmit)" "❌ Fail "; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "TypeScript (tsc --noEmit)" "✅ Pass "; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Running ESLint" $$LOG; then \
-		if grep -A5 "Running ESLint" $$LOG | grep -q "error\|problem" 2>/dev/null; then \
+	if grep -q "Running ESLint" "$$LOG"; then \
+		if grep -A5 "Running ESLint" "$$LOG" | grep -q "error\|problem" 2>/dev/null; then \
 			printf "│ %-33s │ %-7s │\n" "ESLint" "❌ Fail "; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "ESLint" "✅ Pass "; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Running unit tests" $$LOG; then \
-		TESTS=$$(grep -oE "Tests[[:space:]]+[0-9]+ passed" $$LOG | grep -oE "[0-9]+" | head -1); \
+	if grep -q "Running unit tests" "$$LOG"; then \
+		TESTS=$$(grep -oE "Tests[[:space:]]+[0-9]+ passed" "$$LOG" | grep -oE "[0-9]+" | head -1); \
 		if [ -n "$$TESTS" ]; then \
 			printf "│ %-33s │ %-7s │\n" "Unit Tests ($$TESTS tests)" "✅ Pass "; \
-		elif grep -q "FAIL\|failed" $$LOG; then \
+		elif grep -q "FAIL\|failed" "$$LOG"; then \
 			printf "│ %-33s │ %-7s │\n" "Unit Tests" "❌ Fail "; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "Unit Tests" "✅ Pass "; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Building extension" $$LOG; then \
-		if grep -q "Build complete" $$LOG; then \
+	if grep -q "Building extension" "$$LOG"; then \
+		if grep -q "Build complete" "$$LOG"; then \
 			printf "│ %-33s │ %-7s │\n" "Build" "✅ Pass "; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "Build" "❌ Fail "; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Manifest validation" $$LOG; then \
-		if grep -q "Manifest validation passed" $$LOG; then \
+	if grep -q "Manifest validation" "$$LOG"; then \
+		if grep -q "Manifest validation passed" "$$LOG"; then \
 			printf "│ %-33s │ %-7s │\n" "Manifest Validation" "✅ Pass "; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "Manifest Validation" "❌ Fail "; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Running E2E tests" $$LOG; then \
-		E2E_TESTS=$$(grep -oE "[0-9]+ passed" $$LOG | tail -1 | grep -oE "[0-9]+"); \
-		if [ -n "$$E2E_TESTS" ] && ! grep -q "failed" $$LOG; then \
+	if grep -q "Running E2E tests" "$$LOG"; then \
+		E2E_TESTS=$$(grep -oE "[0-9]+ passed" "$$LOG" | tail -1 | grep -oE "[0-9]+"); \
+		if [ -n "$$E2E_TESTS" ] && ! grep -q "failed" "$$LOG"; then \
 			printf "│ %-33s │ %-7s │\n" "E2E Tests ($$E2E_TESTS tests)" "✅ Pass "; \
 		else \
-			FAILED=$$(grep -oE "[0-9]+ failed" $$LOG | tail -1 | grep -oE "[0-9]+"); \
+			FAILED=$$(grep -oE "[0-9]+ failed" "$$LOG" | tail -1 | grep -oE "[0-9]+"); \
 			if [ -n "$$FAILED" ]; then \
 				printf "│ %-33s │ %-7s │\n" "E2E Tests ($$FAILED failed)" "❌ Fail "; \
 			else \
@@ -103,16 +107,9 @@ ci-summary:
 	fi
 	@echo ""
 
-# Quick CI (skips E2E for faster iteration)
-ci-quick:
-	@$(MAKE) ci-quick-run 2>&1 | tee /tmp/nutube-ci.log; \
-	EXIT_CODE=$${PIPESTATUS[0]}; \
-	$(MAKE) ci-quick-summary EXIT_CODE=$$EXIT_CODE; \
-	exit $$EXIT_CODE
-
 # Internal target for quick CI
 # Note: clean is run first to simulate fresh CI checkout (prevents stale artifact issues)
-ci-quick-run: clean typecheck lint test build
+ci-quick-run: clean typecheck lint test security build
 
 # Generate summary table for quick CI
 ci-quick-summary:
@@ -120,44 +117,43 @@ ci-quick-summary:
 	@echo "┌───────────────────────────────────┬──────────┐"
 	@echo "│              Check                │  Result  │"
 	@echo "├───────────────────────────────────┼──────────┤"
-	@LOG=/tmp/nutube-ci.log; \
-	if grep -q "tsc --noEmit" $$LOG; then \
-		if grep -A1 "tsc --noEmit" $$LOG | grep -q "error\|Error" 2>/dev/null; then \
+	@if grep -q "tsc --noEmit" "$$LOG"; then \
+		if grep -A1 "tsc --noEmit" "$$LOG" | grep -q "error\|Error" 2>/dev/null; then \
 			printf "│ %-33s │ %-7s │\n" "TypeScript (tsc --noEmit)" "❌ Fail"; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "TypeScript (tsc --noEmit)" "✅ Pass"; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Running ESLint" $$LOG; then \
-		if grep -A5 "Running ESLint" $$LOG | grep -q "error\|problem" 2>/dev/null; then \
+	if grep -q "Running ESLint" "$$LOG"; then \
+		if grep -A5 "Running ESLint" "$$LOG" | grep -q "error\|problem" 2>/dev/null; then \
 			printf "│ %-33s │ %-7s │\n" "ESLint" "❌ Fail"; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "ESLint" "✅ Pass"; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Running unit tests" $$LOG; then \
-		TESTS=$$(grep -oE "Tests[[:space:]]+[0-9]+ passed" $$LOG | grep -oE "[0-9]+" | head -1); \
+	if grep -q "Running unit tests" "$$LOG"; then \
+		TESTS=$$(grep -oE "Tests[[:space:]]+[0-9]+ passed" "$$LOG" | grep -oE "[0-9]+" | head -1); \
 		if [ -n "$$TESTS" ]; then \
 			printf "│ %-33s │ %-7s │\n" "Unit Tests ($$TESTS tests)" "✅ Pass"; \
-		elif grep -q "FAIL\|failed" $$LOG; then \
+		elif grep -q "FAIL\|failed" "$$LOG"; then \
 			printf "│ %-33s │ %-7s │\n" "Unit Tests" "❌ Fail"; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "Unit Tests" "✅ Pass"; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Building extension" $$LOG; then \
-		if grep -q "Build complete" $$LOG; then \
+	if grep -q "Building extension" "$$LOG"; then \
+		if grep -q "Build complete" "$$LOG"; then \
 			printf "│ %-33s │ %-7s │\n" "Build" "✅ Pass"; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "Build" "❌ Fail"; \
 		fi; \
 	fi; \
 	echo "├───────────────────────────────────┼──────────┤"; \
-	if grep -q "Manifest validation" $$LOG; then \
-		if grep -q "Manifest validation passed" $$LOG; then \
+	if grep -q "Manifest validation" "$$LOG"; then \
+		if grep -q "Manifest validation passed" "$$LOG"; then \
 			printf "│ %-33s │ %-7s │\n" "Manifest Validation" "✅ Pass"; \
 		else \
 			printf "│ %-33s │ %-7s │\n" "Manifest Validation" "❌ Fail"; \
@@ -209,7 +205,10 @@ test-watch:
 # =============================================================================
 build:
 	@echo "🏗️  Building extension..."
-	npm run build
+	npm run package:chrome
+	npm run package:firefox
+	npm run package:source
+	npx web-ext lint --source-dir dist-firefox
 	@$(MAKE) verify-build
 
 # Verify build artifacts (mirrors the CI verification step)
@@ -224,6 +223,9 @@ verify-build:
 	@test -f dist/content.js || (echo "❌ Missing content.js" && exit 1)
 	@test -f dist/dashboard.html || (echo "❌ Missing dashboard.html" && exit 1)
 	@test -f dist/dashboard.js || (echo "❌ Missing dashboard.js" && exit 1)
+	@test -f dist-firefox/manifest.json || (echo "❌ Missing Firefox manifest.json" && exit 1)
+	@test -n "$$(find web-ext-artifacts -name 'nutube-chrome-*.zip' -print -quit)" || (echo "❌ Missing Chrome ZIP" && exit 1)
+	@test -n "$$(find web-ext-artifacts -name 'nutube-firefox-*.zip' -print -quit)" || (echo "❌ Missing Firefox ZIP" && exit 1)
 	@echo ""
 	@echo "Validating manifest.json..."
 	@node -e " \
@@ -263,7 +265,7 @@ e2e-setup:
 # =============================================================================
 security:
 	@echo "🔒 Running security audit..."
-	npm audit --audit-level=high || true
+	npm run audit:ci
 
 # Strict security audit (fails on any vulnerability)
 security-strict:
@@ -279,7 +281,7 @@ install:
 
 # Clean build artifacts
 clean:
-	rm -rf dist/ coverage/ playwright-report/ test-results/
+	rm -rf dist/ dist-firefox/ coverage/ playwright-report/ test-results/
 
 # Watch mode for development
 dev:

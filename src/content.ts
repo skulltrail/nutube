@@ -40,8 +40,10 @@
  */
 
 import { MessageType } from './types';
+import { playlistAccess, readPlaylist, type PlaylistAccess } from './playlist';
+import { saveOrder } from './order';
+import { enqueuePlaylistMutation, fetchWithRetry } from './requests';
 import {
-  parseVideoItem,
   parseSubscriptionVideoItem,
   parseLockupViewModel,
   parseRelativeTime,
@@ -89,6 +91,7 @@ interface Playlist {
   title: string;
   videoCount: number;
   thumbnail?: string;
+  access?: PlaylistAccess;
 }
 
 interface InnerTubeContext {
@@ -106,14 +109,8 @@ interface NuTubeSettings {
 
 const DEFAULT_CLIENT_VERSION = '2.20250109.00.00';
 const DEFAULT_CLIENT_NAME = 'WEB';
-const DEFAULT_RETRIES = 2;
-const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 
 let cachedSettings: { value: NuTubeSettings; fetchedAt: number } | null = null;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
 
 async function getSettings(): Promise<NuTubeSettings> {
   const now = Date.now();
@@ -200,27 +197,8 @@ function buildContext(): InnerTubeContext {
   };
 }
 
-// YouTube playlist mutations are stateful and can conflict when fired in parallel.
-// Queue writes per playlist so rapid deletes/reorders don't stomp on each other.
-const playlistMutationQueues = new Map<string, Promise<void>>();
-
-async function enqueuePlaylistMutation<T>(playlistId: string, task: () => Promise<T>): Promise<T> {
-  const previous = playlistMutationQueues.get(playlistId) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(task);
-  const settled = next.then(() => undefined, () => undefined);
-  playlistMutationQueues.set(playlistId, settled);
-
-  try {
-    return await next;
-  } finally {
-    if (playlistMutationQueues.get(playlistId) === settled) {
-      playlistMutationQueues.delete(playlistId);
-    }
-  }
-}
-
 // Make authenticated InnerTube API request
-async function innertubeRequest(endpoint: string, body: object): Promise<any> {
+async function innertubeRequest(endpoint: string, body: object, retries?: number): Promise<any> {
   const sapisid = getSapisidCookie();
 
   if (!sapisid) {
@@ -234,85 +212,36 @@ async function innertubeRequest(endpoint: string, body: object): Promise<any> {
 
   const context = buildContext();
   const settings = await getSettings();
-  const maxRetries = Math.max(0, settings.operationRetries ?? DEFAULT_RETRIES);
-
-  for (let attempt = 0; ; attempt += 1) {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': authHeader,
-        'X-Origin': origin,
-        'X-Youtube-Client-Name': '1',
-        'X-Youtube-Client-Version': context.client.clientVersion,
-      },
-      body: JSON.stringify({
-        context,
-        ...body,
-      }),
-      credentials: 'include',
-    });
-
-    if (response.ok) {
-      return response.json();
-    }
-
-    const shouldRetry = RETRYABLE_STATUS_CODES.has(response.status) && attempt < maxRetries;
-    if (!shouldRetry) {
-      if (response.status === 401 || response.status === 403) {
-        throw new Error('YouTube authentication expired. Refresh youtube.com and try again.');
-      }
-      throw new Error(`InnerTube API error: ${response.status}`);
-    }
-
-    const jitter = Math.floor(Math.random() * 150);
-    const backoffMs = 400 * (2 ** attempt) + jitter;
-    debugLog(`Retrying ${endpoint} after ${response.status} (${attempt}/${maxRetries}) in ${backoffMs}ms`);
-    await sleep(backoffMs);
+  const response = await fetchWithRetry(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': authHeader,
+      'X-Origin': origin,
+      'X-Youtube-Client-Name': '1',
+      'X-Youtube-Client-Version': context.client.clientVersion,
+    },
+    body: JSON.stringify({ context, ...body }),
+    credentials: 'include',
+  }, retries ?? settings.operationRetries);
+  if (response.ok) return response.json();
+  if (response.status === 429) {
+    const retry = response.headers.get('Retry-After');
+    throw new Error('YouTube rate limit. Stop and try later.' + (retry ? ' Retry-After: ' + retry : ''));
   }
+  if (response.status === 401 || response.status === 403) {
+    throw new Error('YouTube authentication expired. Refresh youtube.com and try again.');
+  }
+  throw new Error(`InnerTube API error: ${response.status}`);
 }
 
-// Shared helper: fetch videos from any playlist by browse ID
-async function fetchPlaylistVideos(browseId: string): Promise<Video[]> {
-  const videos: Video[] = [];
-  let continuation: string | null = null;
+function fetchPlaylistVideos(browseId: string): Promise<Video[]> {
+  return readPlaylist(browseId, body => innertubeRequest('browse', body));
+}
 
-  const initialData = await innertubeRequest('browse', {
-    browseId,
-  });
-
-  const contents = initialData.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents?.[0]?.playlistVideoListRenderer?.contents || [];
-
-  for (const item of contents) {
-    if (item.playlistVideoRenderer) {
-      const video = parseVideoItem(item);
-      if (video) videos.push(video);
-    }
-    if (item.continuationItemRenderer) {
-      continuation = item.continuationItemRenderer.continuationEndpoint?.continuationCommand?.token;
-    }
-  }
-
-  while (continuation) {
-    const contData = await innertubeRequest('browse', {
-      continuation,
-    });
-
-    const contContents = contData.onResponseReceivedActions?.[0]?.appendContinuationItemsAction?.continuationItems || [];
-    continuation = null;
-
-    for (const item of contContents) {
-      if (item.playlistVideoRenderer) {
-        const video = parseVideoItem(item);
-        if (video) videos.push(video);
-      }
-      if (item.continuationItemRenderer) {
-        continuation = item.continuationItemRenderer.continuationEndpoint?.continuationCommand?.token;
-      }
-    }
-  }
-
-  return videos;
+// Reordering gets a fresh, complete snapshot and never retries a rejected request.
+function readOrder() {
+  return readPlaylist('VLWL', body => innertubeRequest('browse', body, 0), true);
 }
 
 // Fetch Watch Later playlist
@@ -622,6 +551,7 @@ function findPlaylistsInObject(obj: any, playlists: Playlist[], visited = new We
 
         playlists.push({
           id: contentId,
+          access: playlistAccess(lockup, contentId),
           title: title,
           videoCount,
           thumbnail: extractPlaylistThumbnail(lockup),
@@ -636,6 +566,7 @@ function findPlaylistsInObject(obj: any, playlists: Playlist[], visited = new We
     if (!playlists.find(p => p.id === renderer.playlistId)) {
       playlists.push({
         id: renderer.playlistId,
+        access: playlistAccess(renderer, renderer.playlistId),
         title: renderer.title?.runs?.[0]?.text || renderer.title?.simpleText || 'Unknown',
         videoCount: parseInt(renderer.videoCount || renderer.videoCountText?.runs?.[0]?.text || '0', 10),
         thumbnail: renderer.thumbnail?.thumbnails?.[0]?.url,
@@ -696,7 +627,7 @@ async function getUserPlaylists(): Promise<Playlist[]> {
   }
 
   // Fill in missing metadata from the individual playlist page when needed.
-  const playlistsNeedingDetails = playlists.filter(p => p.videoCount === 0 || !p.thumbnail);
+  const playlistsNeedingDetails = playlists.filter(p => !p.access || p.videoCount === 0 || !p.thumbnail);
   if (playlistsNeedingDetails.length > 0) {
     debugLog('Fetching individual playlist details for', playlistsNeedingDetails.length, 'playlists');
 
@@ -709,6 +640,7 @@ async function getUserPlaylists(): Promise<Playlist[]> {
           const playlistData = await innertubeRequest('browse', {
             browseId: `VL${playlist.id}`,
           });
+          playlist.access = playlistAccess(playlistData, playlist.id) ?? playlist.access;
 
           if (playlist.videoCount === 0) {
             const videoCount = extractVideoCountFromPlaylistDetails(playlistData);
@@ -861,6 +793,17 @@ async function createPlaylist(title: string): Promise<{ success: boolean; playli
     console.warn('Create playlist error:', e.message);
     return { success: false, error: e.message || String(e) };
   }
+}
+
+// Unsave the playlist for this account. Never fall back to deleting it.
+async function removeFromLibrary(playlistId: string) {
+  return enqueuePlaylistMutation(playlistId, async () => {
+    const result = await innertubeRequest('like/removelike', { target: { playlistId } }, 0);
+    if (result.error || result.alerts?.some((alert: any) => alert.alertRenderer?.type === 'ERROR')) {
+      throw new Error('YouTube rejected the library removal.');
+    }
+    return { success: true };
+  });
 }
 
 // Delete a playlist
@@ -1444,15 +1387,23 @@ function registerDashboardShortcut(): void {
   }, { passive: false });
 }
 
-registerDashboardShortcut();
-
-// Listen for messages from background script
-chrome.runtime.onMessage.addListener((message: MessageType, _sender, sendResponse) => {
+function handleMessage(message: MessageType, _sender: chrome.runtime.MessageSender, sendResponse: (result: object) => void) {
   (async () => {
     try {
       switch (message.type) {
         case 'PING': {
           sendResponse({ success: true, data: 'pong' });
+          break;
+        }
+        case 'GET_ORDER': {
+          sendResponse({ success: true, data: await readOrder() });
+          break;
+        }
+        case 'SAVE_ORDER': {
+          const saved = await enqueuePlaylistMutation('WL', () =>
+            saveOrder(message.original, message.target, readOrder, actions =>
+              innertubeRequest('browse/edit_playlist', { playlistId: 'WL', actions }, 0)));
+          sendResponse({ success: true, data: saved });
           break;
         }
         case 'GET_WATCH_LATER': {
@@ -1550,6 +1501,10 @@ chrome.runtime.onMessage.addListener((message: MessageType, _sender, sendRespons
           sendResponse(cpResult);
           break;
         }
+        case 'REMOVE_FROM_LIBRARY': {
+          sendResponse(await removeFromLibrary(message.playlistId));
+          break;
+        }
         case 'DELETE_PLAYLIST': {
           const dpResult = await deletePlaylist(message.playlistId);
           sendResponse(dpResult);
@@ -1575,6 +1530,12 @@ chrome.runtime.onMessage.addListener((message: MessageType, _sender, sendRespons
   })();
 
   return true; // Keep the message channel open for async response
-});
+}
 
-console.log('NuTube content script loaded');
+// A relay reconnect can inject the bundle again into the same isolated world.
+const scope = globalThis as typeof globalThis & { nutubeListening?: boolean };
+if (!scope.nutubeListening) {
+  registerDashboardShortcut();
+  chrome.runtime.onMessage.addListener(handleMessage);
+  scope.nutubeListening = true;
+}

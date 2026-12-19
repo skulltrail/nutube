@@ -176,8 +176,11 @@ export function parseLockupViewModel(lockup: any): Video | null {
   const metadata = lockup.metadata?.lockupMetadataViewModel;
   const title = metadata?.title?.content || 'Unknown';
 
-  let channel = 'Unknown';
-  let channelId = '';
+  // Some playlist rows put the channel on the avatar and start the text with views.
+  const avatar = metadata?.image?.decoratedAvatarViewModel;
+  const channelEndpoint = avatar?.rendererContext?.commandContext?.onTap?.innertubeCommand?.browseEndpoint;
+  let channel = avatar?.a11yLabel?.match(/^Go to channel (.+)$/)?.[1] || channelEndpoint?.canonicalBaseUrl?.slice(1) || 'Unknown';
+  let channelId = channelEndpoint?.browseId || '';
   let publishedAt = '';
   const metadataRows = metadata?.metadata?.contentMetadataViewModel?.metadataRows || [];
   for (const row of metadataRows) {
@@ -213,32 +216,25 @@ export function parseLockupViewModel(lockup: any): Video | null {
 }
 
 export function parseRelativeTime(text: string): number | undefined {
+  const age = parseRelativeAgeMs(text);
+  return age === undefined ? undefined : Date.now() - age;
+}
+
+export function parseRelativeAgeMs(text: string): number | undefined {
   if (!text) return undefined;
 
-  const now = Date.now();
   const lowerText = text.toLowerCase();
-
+  if (/\bjust now\b/.test(lowerText)) return 0;
   const match = lowerText.match(/(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago/);
-  if (!match) {
-    const altMatch = lowerText.match(/(?:streamed|uploaded)\s*(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago/);
-    if (!altMatch) return undefined;
-    const [, num, unit] = altMatch;
-    return computeTimestamp(now, parseInt(num, 10), unit);
-  }
-
-  const [, num, unit] = match;
-  return computeTimestamp(now, parseInt(num, 10), unit);
+  return match ? Number(match[1]) * msPerUnit[match[2]] : undefined;
 }
 
-export function computeTimestamp(now: number, num: number, unit: string): number {
-  const msPerUnit: Record<string, number> = {
-    second: 1000,
-    minute: 60 * 1000,
-    hour: 60 * 60 * 1000,
-    day: 24 * 60 * 60 * 1000,
-    week: 7 * 24 * 60 * 60 * 1000,
-    month: 30 * 24 * 60 * 60 * 1000,
-    year: 365 * 24 * 60 * 60 * 1000,
-  };
-  return now - num * (msPerUnit[unit] || 0);
-}
+const msPerUnit: Record<string, number> = {
+  second: 1000,
+  minute: 60 * 1000,
+  hour: 60 * 60 * 1000,
+  day: 24 * 60 * 60 * 1000,
+  week: 7 * 24 * 60 * 60 * 1000,
+  month: 30 * 24 * 60 * 60 * 1000,
+  year: 365 * 24 * 60 * 60 * 1000,
+};

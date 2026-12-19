@@ -4,7 +4,6 @@
   "version": "1.0.0",
   "description": "YouTube for keyboard warriors",
   "permissions": [
-    "cookies",
     "storage",
     "tabs",
     "scripting",

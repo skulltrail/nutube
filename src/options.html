@@ -9,31 +9,46 @@
       color-scheme: dark;
       --bg: #0f0f11;
       --card: #17171a;
-      --border: #2a2a2f;
+      --border: #494951;
+      --field: #111114;
       --text: #ececf0;
       --muted: #a3a3aa;
-      --accent: #ff4444;
+      --accent: #ff7878;
+      --action: #ba2330;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        color-scheme: light;
+        --bg: #f5f5f4;
+        --card: #fff;
+        --field: #fafafa;
+        --text: #1a1a1b;
+        --border: #99999f;
+        --muted: #51515a;
+        --accent: #ac1d28;
+      }
     }
 
     * { box-sizing: border-box; }
 
     body {
       margin: 0;
-      background: radial-gradient(circle at top right, #1f1f22 0%, var(--bg) 45%);
+      background: var(--bg);
       color: var(--text);
-      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      line-height: 1.4;
+      font: 15px/1.5 system-ui, sans-serif;
     }
 
     main {
       max-width: 760px;
-      margin: 30px auto;
+      margin: clamp(20px, 7vh, 80px) auto;
       padding: 0 18px 24px;
     }
 
     h1 {
       margin: 0 0 10px;
-      font-size: 22px;
+      font-size: 26px;
+      letter-spacing: -0.025em;
     }
 
     p {
@@ -45,7 +60,7 @@
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px;
+      padding: clamp(14px, 4vw, 28px);
       display: grid;
       gap: 16px;
     }
@@ -53,17 +68,27 @@
     label {
       display: grid;
       gap: 8px;
-      font-size: 12px;
+      font-size: 14px;
+      min-width: 0;
     }
 
     input, select {
       border: 1px solid var(--border);
-      background: #111114;
+      background: var(--field);
       color: var(--text);
       border-radius: 8px;
       padding: 8px 10px;
       font: inherit;
+      min-width: 0;
+      width: 100%;
+      font-variant-numeric: tabular-nums;
+      caret-color: var(--accent);
     }
+
+    #keymap-json { font: 13px/1.6 ui-monospace, monospace; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    button:hover, input:hover, select:hover { border-color: var(--accent); }
+    small { color: var(--muted); font-size: 13px; }
 
     .row {
       display: grid;
@@ -78,11 +103,14 @@
     .actions {
       display: flex;
       gap: 10px;
+      flex-wrap: wrap;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
     }
 
     button {
       border: 1px solid var(--border);
-      background: #1f1f24;
+      background: var(--field);
       color: var(--text);
       border-radius: 8px;
       padding: 9px 12px;
@@ -91,13 +119,17 @@
     }
 
     button.primary {
-      border-color: var(--accent);
-      background: #2b1414;
+      border-color: var(--action);
+      background: var(--action);
+      color: white;
+      font-weight: 600;
     }
 
+    button.primary:hover { background: #a01924; }
+    .status.error { color: var(--accent); }
     .status {
-      min-height: 16px;
-      font-size: 12px;
+      min-height: 21px;
+      font-size: 14px;
       color: var(--muted);
     }
 
@@ -111,9 +143,9 @@
 <body>
   <main>
     <h1>NuTube Settings</h1>
-    <p>Tune behavior for performance, startup, and keyboard defaults.</p>
+    <p>Choose where NuTube opens and how it searches and manages your queue.</p>
 
-    <section class="card">
+    <form class="card" id="settings">
       <div class="row">
         <label>
           Default tab
@@ -126,44 +158,47 @@
         </label>
 
         <label>
-          Operation concurrency (1-8)
-          <input id="operation-concurrency" type="number" min="1" max="8" step="1">
+          Parallel operations (1-8)
+          <input id="operation-concurrency" type="number" min="1" max="8" step="1" required>
         </label>
       </div>
 
       <div class="row">
         <label>
           Operation retries (0-5)
-          <input id="operation-retries" type="number" min="0" max="5" step="1">
+          <input id="operation-retries" type="number" min="0" max="5" step="1" required>
         </label>
 
         <label>
           Fuzzy search threshold (0.1-0.95)
-          <input id="fuzzy-threshold" type="number" min="0.1" max="0.95" step="0.05">
+          <input id="fuzzy-threshold" type="number" min="0.1" max="0.95" step="0.05" required>
+          <small>Higher values show closer matches.</small>
         </label>
       </div>
 
       <div class="row single">
         <label>
           Watched threshold (1-100%)
-          <input id="watched-threshold" type="number" min="1" max="100" step="1">
+          <input id="watched-threshold" type="number" min="1" max="100" step="1" required>
+          <small>Videos at or above this percentage count as watched when hiding or removing watched videos.</small>
         </label>
       </div>
 
       <div class="row single">
         <label>
           Key mapping (JSON)
-          <input id="keymap-json" type="text" placeholder='{"delete":"x","move":"m","refresh":"r"}'>
+          <input id="keymap-json" type="text" spellcheck="false" placeholder='{"delete":"x","move":"m","refresh":"r"}'>
+          <small>Use one key each for delete, move and refresh. Leave blank to restore the default shortcuts.</small>
         </label>
       </div>
 
       <div class="actions">
-        <button id="save" class="primary">Save Settings</button>
-        <button id="reset">Reset Defaults</button>
+        <button id="save" type="submit" class="primary">Save Settings</button>
+        <button id="reset" type="button">Reset Defaults</button>
       </div>
 
-      <div id="status" class="status"></div>
-    </section>
+      <div id="status" class="status" role="status"></div>
+    </form>
   </main>
   <script src="options.js"></script>
 </body>

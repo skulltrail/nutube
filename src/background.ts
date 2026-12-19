@@ -68,6 +68,8 @@ async function openSidePanel(tabId: number): Promise<void> {
 const relayableMessageTypes = new Set<string>([
   'PING',
   'GET_WATCH_LATER',
+  'GET_ORDER',
+  'SAVE_ORDER',
   'GET_SUBSCRIPTIONS',
   'GET_MORE_SUBSCRIPTIONS',
   'GET_PLAYLISTS',
@@ -86,6 +88,7 @@ const relayableMessageTypes = new Set<string>([
   'GET_PLAYLIST_VIDEOS',
   'REMOVE_FROM_PLAYLIST',
   'CREATE_PLAYLIST',
+  'REMOVE_FROM_LIBRARY',
   'DELETE_PLAYLIST',
   'RENAME_PLAYLIST',
   'MOVE_PLAYLIST_VIDEO',
@@ -107,7 +110,8 @@ function isTrustedExtensionPage(sender: chrome.runtime.MessageSender): boolean {
   if (sender.id !== chrome.runtime.id || !sender.url) return false;
 
   const allowedPaths = ['dashboard.html', 'options.html'];
-  return allowedPaths.some((path) => sender.url!.startsWith(chrome.runtime.getURL(path)));
+  const page = sender.url.split(/[?#]/, 1)[0];
+  return allowedPaths.some((path) => page === chrome.runtime.getURL(path));
 }
 
 // Find an existing YouTube tab or create one
@@ -131,37 +135,30 @@ async function getYouTubeTabImpl(): Promise<chrome.tabs.Tab> {
     url: ['https://www.youtube.com/*', 'https://youtube.com/*'],
   });
 
-  if (tabs.length > 0) {
-    return tabs[0];
-  }
+  const available = tabs.filter(tab => !tab.discarded);
+  const ready = available.filter(tab => tab.status === 'complete');
+  const tab = ready.find(tab => tab.active) ?? ready[0] ?? available.find(tab => tab.active)
+    ?? available[0] ?? await chrome.tabs.create({ url: 'https://www.youtube.com', active: false });
+  if (tab.status === 'complete' || tab.id === undefined) return tab;
 
-  // No YouTube tab found, create one (in background)
-  const newTab = await chrome.tabs.create({
-    url: 'https://www.youtube.com',
-    active: false,
-  });
-
-  // Wait for the tab to finish loading
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
+  const id = tab.id;
+  return new Promise<chrome.tabs.Tab>((resolve, reject) => {
+    const finish = (error?: Error) => {
+      clearTimeout(timeout);
       chrome.tabs.onUpdated.removeListener(listener);
-      reject(new Error('Timeout waiting for YouTube tab to load'));
-    }, 30000);
-
-    const listener = (tabId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
-      if (tabId === newTab.id && changeInfo.status === 'complete') {
-        clearTimeout(timeout);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }
+      if (error) reject(error);
+      else resolve(tab);
     };
+    const listener = (tabId: number, change: chrome.tabs.TabChangeInfo) => {
+      if (tabId === id && change.status === 'complete') finish();
+    };
+    const timeout = setTimeout(() => finish(new Error('Timeout waiting for YouTube tab to load')), 30_000);
     chrome.tabs.onUpdated.addListener(listener);
+    // Completion may have fired between query/create and registering the listener.
+    chrome.tabs.get(id).then(current => {
+      if (current.status === 'complete') finish();
+    }, finish);
   });
-
-  // Additional delay to ensure content script is loaded
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-
-  return newTab;
 }
 
 // Send message to content script with retry
@@ -176,6 +173,9 @@ async function sendToContentScript(message: MessageType, retryCount = 0): Promis
     const response = await chrome.tabs.sendMessage(tab.id, message);
     return response;
   } catch (error: any) {
+    // A lost response can mean YouTube already accepted the write.
+    if (message.type === 'SAVE_ORDER') throw new Error('Lost the edit response. Check Watch Later before planning again.');
+    if (message.type === 'REMOVE_FROM_LIBRARY') throw new Error('Lost the response. Refresh your library to check the playlist.');
     if (retryCount >= 2) {
       throw new Error(`Failed to communicate with YouTube tab after 3 attempts: ${error.message}`);
     }
@@ -195,6 +195,8 @@ async function sendToContentScript(message: MessageType, retryCount = 0): Promis
     return sendToContentScript(message, retryCount + 1);
   }
 }
+
+let savingOrder = false;
 
 // Handle messages from dashboard
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -239,6 +241,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  const saving = message.type === 'SAVE_ORDER';
+  if (saving && savingOrder) {
+    sendResponse({ success: false, error: 'Already saving a Watch Later order.' });
+    return false;
+  }
+  if (saving) savingOrder = true;
+
   // Handle the async operation
   (async () => {
     try {
@@ -246,6 +255,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse(response);
     } catch (error: any) {
       sendResponse({ success: false, error: error.message || String(error) });
+    } finally {
+      if (saving) savingOrder = false;
     }
   })();
 
@@ -280,5 +291,3 @@ chrome.commands.onCommand.addListener(async (command) => {
     }
   }
 });
-
-console.log('NuTube background service worker loaded');

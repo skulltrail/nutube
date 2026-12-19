@@ -8,12 +8,14 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
-      // NOTE: Source files have Chrome API dependencies that don't exist in Node.js
-      // Tests re-implement the parsing logic for testability rather than importing directly.
-      // Coverage tracks the test helper implementations, not the actual src files.
-      include: ['tests/**/*.ts'],
-      exclude: ['tests/setup.ts', 'tests/fixtures/**'],
+      include: ['src/parsers.ts', 'src/library.ts', 'src/background.ts', 'src/requests.ts', 'src/order.ts', 'src/playlist.ts'],
+      exclude: [],
+      thresholds: {
+        statements: 90,
+        branches: 80,
+        functions: 90,
+        lines: 90,
+      },
     },
-    setupFiles: ['./tests/setup.ts'],
   },
 });
