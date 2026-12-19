@@ -1,8 +1,8 @@
 import { parseLockupViewModel, parseVideoItem, type Video } from './parsers';
 
-type Browse = (body: { browseId: string } | { continuation: string }) => Promise<any>;
+export type Browse = (body: { browseId: string } | { continuation: string }) => Promise<any>;
 
-export type PlaylistAccess = 'owned' | 'saved';
+export type PlaylistAccess = 'owned' | 'saved' | 'system';
 
 // Only inspect controls for this playlist. The page also contains menus for
 // individual videos, recommendations and other playlists.
@@ -19,6 +19,7 @@ function controlAccess(node: any, id: string): PlaylistAccess | undefined {
 }
 
 export function playlistAccess(data: any, id: string): PlaylistAccess | undefined {
+  if (id === 'WL' || id === 'LL') return 'system';
   const header = data.header?.playlistHeaderRenderer ?? data;
   const owned = header.isOwned ?? header.isEditable;
   if (typeof owned === 'boolean') return owned ? 'owned' : 'saved';
@@ -76,7 +77,7 @@ function nextList(data: any, playlistId: string) {
   throw new Error('YouTube returned an unreadable playlist page.');
 }
 
-function expectedSize(data: any): number | undefined {
+export function playlistVideoCount(data: any): number | undefined {
   const header = data.header?.playlistHeaderRenderer;
   const sidebar = data.sidebar?.playlistSidebarRenderer?.items?.find((item: any) => item.playlistSidebarPrimaryInfoRenderer);
   const count = header?.numVideosText;
@@ -92,9 +93,18 @@ function expectedSize(data: any): number | undefined {
   }
 }
 
+export function continuationToken(more: any): string {
+  const endpoint = more.continuationEndpoint ?? more.button?.buttonRenderer?.command ??
+    more.continuationCommand?.innertubeCommand;
+  const token = endpoint?.continuationCommand?.token ?? endpoint?.commandExecutorCommand?.commands
+    ?.find((cmd: any) => cmd.continuationCommand)?.continuationCommand.token;
+  if (!token || typeof token !== 'string') throw new Error('Missing playlist continuation token.');
+  return token;
+}
+
 export async function readPlaylist(browseId: string, browse: Browse, strict = false): Promise<Video[]> {
   const data = await browse({ browseId });
-  const total = expectedSize(data);
+  const total = playlistVideoCount(data);
   const videos: Video[] = [];
   const seen = new Set<string>();
   const playlistId = strict ? '' : browseId.slice(2);
@@ -106,11 +116,7 @@ export async function readPlaylist(browseId: string, browse: Browse, strict = fa
     for (const item of page.contents) {
       const more = item.continuationItemRenderer ?? item.continuationItemViewModel;
       if (more) {
-        const endpoint = more.continuationEndpoint ?? more.button?.buttonRenderer?.command ??
-          more.continuationCommand?.innertubeCommand;
-        token = endpoint?.continuationCommand?.token ?? endpoint?.commandExecutorCommand?.commands
-          ?.find((cmd: any) => cmd.continuationCommand)?.continuationCommand.token ?? token;
-        if (!token) throw new Error('Missing playlist continuation token.');
+        token = continuationToken(more);
       } else {
         const video = parseVideoItem(item) ?? (!strict && parseLockupViewModel(item.lockupViewModel));
         if (video) videos.push(video);

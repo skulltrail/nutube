@@ -188,15 +188,21 @@ test.describe('NuTube Extension', () => {
       const endpoint = new URL(request.url()).pathname.replace('/youtubei/v1/', '');
       const body = request.postDataJSON() ?? {};
       delete body.context;
-      if (endpoint === 'guide') return route.fulfill({ json: {} });
       if (endpoint !== 'browse') {
         writes.push({ endpoint, ...body });
         return route.fulfill({ json: writes.length === 1 ? { error: { code: 403 } } : {} });
       }
-      if (body.browseId === 'FElibrary') return route.fulfill({ json: { contents: [
+      if (body.browseId === 'FEplaylist_aggregation') return route.fulfill({ json: { contents: { richGridRenderer: { contents: [
         { playlistRenderer: { playlistId: 'mine', title: { simpleText: 'My list' } } },
-        { lockupViewModel: { contentId: 'theirs', contentType: 'LOCKUP_CONTENT_TYPE_PLAYLIST',
-          metadata: { lockupMetadataViewModel: { title: { content: 'Saved list' } } } } },
+        { continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: 'more' } } } },
+      ] } } } });
+      if (body.continuation === 'more') return route.fulfill({ json: { onResponseReceivedActions: [
+        { appendContinuationItemsAction: { continuationItems: [
+          { lockupViewModel: { contentId: 'theirs', contentType: 'LOCKUP_CONTENT_TYPE_PLAYLIST',
+            metadata: { lockupMetadataViewModel: { title: { content: 'Saved list' } } } } },
+          { playlistRenderer: { playlistId: 'WL', title: { simpleText: 'Watch Later' } } },
+          { playlistRenderer: { playlistId: 'LL', title: { simpleText: 'Liked videos' } } },
+        ] } },
       ] } });
       if (body.browseId === 'VLtheirs') return route.fulfill({ json: {
         header: { playlistHeaderRenderer: { isEditable: false } },
@@ -208,14 +214,16 @@ test.describe('NuTube Extension', () => {
         } } }] } },
       } });
       return route.fulfill({ json: { header: { playlistHeaderRenderer: {
-        isEditable: true, numVideosText: { simpleText: '0' },
+        isEditable: true, numVideosText: { simpleText: body.browseId === 'VLLL' ? '1,234' : '0' },
       } } } });
     });
     await youtube.goto('https://www.youtube.com/');
     const page = await context.newPage();
     await page.goto(`chrome-extension://${extensionId}/dashboard.html?relay`);
-    await expect(page.locator('#playlists-count')).toHaveText('2');
+    await expect(page.locator('#playlists-count')).toHaveText('4');
     await page.locator('#tab-playlists').click();
+    await expect(page.locator('.playlist-browser-item').filter({ hasText: 'Liked videos' })
+      .locator('.playlist-count')).toHaveText('1234 videos');
     const saved = page.locator('.playlist-title', { hasText: 'Saved list' });
     await expect(saved).toBeVisible();
     await page.keyboard.press('ArrowDown');
@@ -242,12 +250,21 @@ test.describe('NuTube Extension', () => {
     await expect(saved).toBeVisible();
     await page.keyboard.press('Delete');
     await page.locator('#confirm-ok').click();
-    await expect(page.locator('.playlist-title')).toHaveText(['My list']);
-    await expect(page.locator('#playlists-count')).toHaveText('1');
+    await expect(page.locator('.playlist-title')).toHaveText(['My list', 'Watch Later', 'Liked videos']);
+    await expect(page.locator('#playlists-count')).toHaveText('3');
+    for (const title of ['Watch Later', 'Liked videos']) {
+      await page.locator('.playlist-title', { hasText: title }).click({ button: 'right' });
+      await expect(menu.locator('button')).toHaveText(['Open Playlist']);
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Delete');
+      await expect(page.locator('#confirm-modal')).toBeHidden();
+    }
+    await page.locator('.playlist-title', { hasText: 'My list' }).click({ button: 'right' });
+    await page.keyboard.press('Escape');
     await page.keyboard.press('Delete');
     await expect(page.locator('#confirm-title')).toHaveText('Delete Playlist');
     await page.locator('#confirm-ok').click();
-    await expect(page.locator('#playlists-count')).toHaveText('0');
+    await expect(page.locator('#playlists-count')).toHaveText('2');
     expect(writes).toEqual([
       { endpoint: 'like/removelike', target: { playlistId: 'theirs' } },
       { endpoint: 'like/removelike', target: { playlistId: 'theirs' } },

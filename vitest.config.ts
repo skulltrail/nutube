@@ -8,7 +8,7 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
-      include: ['src/parsers.ts', 'src/library.ts', 'src/background.ts', 'src/requests.ts', 'src/order.ts', 'src/playlist.ts'],
+      include: ['src/parsers.ts', 'src/library.ts', 'src/background.ts', 'src/requests.ts', 'src/order.ts', 'src/playlist.ts', 'src/catalog.ts'],
       exclude: [],
       thresholds: {
         statements: 90,

@@ -3523,6 +3523,10 @@ async function createNewPlaylist() {
 async function removePlaylist(playlist) {
   if (!playlist) return;
   const removal = playlistRemoval(playlist);
+  if (playlist.access === 'system') {
+    showToast('YouTube manages this playlist. It cannot be removed.', 'info');
+    return;
+  }
   if (!removal) {
     showToast('Could not verify playlist ownership. Refresh and try again.', 'info');
     return;
