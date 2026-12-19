@@ -1,0 +1,52 @@
+name: Verify signing access
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Verify access to the Mozilla signing credentials
+        type: choice
+        required: true
+        default: verify
+        options:
+          - verify
+
+permissions: {}
+
+jobs:
+  verify-signing:
+    name: Verify Infisical signing access
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'verify' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Fetch Mozilla issuer from Infisical
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: nutube-release
+          project-slug: nutube
+          env-slug: prod
+          secret-path: /
+          secret-name: WEB_EXT_API_KEY
+          include-imports: false
+
+      - name: Fetch Mozilla signing secret from Infisical
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: nutube-release
+          project-slug: nutube
+          env-slug: prod
+          secret-path: /
+          secret-name: WEB_EXT_API_SECRET
+          include-imports: false
+
+      - name: Check both signing values
+        run: |
+          : "${WEB_EXT_API_KEY:?Missing Mozilla issuer}" "${WEB_EXT_API_SECRET:?Missing Mozilla signing secret}"
+          echo "Retrieved both Mozilla signing values from Infisical."
