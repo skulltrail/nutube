@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>NuTube</title>
   <link rel="icon" type="image/png" href="icons/icon48.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
       --bg-primary: #0a0a0b;
@@ -17,14 +14,15 @@
       --bg-selected: #2d1f1f;
       --border-color: #2a2a2e;
       --text-primary: #e8e8e8;
-      --text-secondary: #888;
-      --text-muted: #555;
-      --accent: #ff4444;
+      color-scheme: dark;
+      --text-secondary: #babac1;
+      --text-muted: #a1a1ab;
+      --accent: #ff6868;
       --accent-dim: #992222;
       --success: #44ff88;
       --warning: #ffaa44;
-      --font-mono: 'JetBrains Mono', monospace;
-      --font-sans: 'Space Grotesk', sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+      --font-sans: 'Space Grotesk', system-ui, sans-serif;
       --modal-overlay: rgba(0, 0, 0, 0.8);
       --preview-overlay: rgba(0, 0, 0, 0.9);
       --search-active-bg: rgba(255, 68, 68, 0.05);
@@ -44,12 +42,13 @@
       --bg-selected: #f5e0e0;
       --border-color: #c5c5c3;
       --text-primary: #1a1a1b;
-      --text-secondary: #666;
-      --text-muted: #999;
-      --accent: #dc2626;
+      color-scheme: light;
+      --text-secondary: #414148;
+      --text-muted: #51515a;
+      --accent: #ac1d28;
       --accent-dim: #f5c6c6;
-      --success: #16a34a;
-      --warning: #ca8a04;
+      --success: #116631;
+      --warning: #805000;
       --modal-overlay: rgba(0, 0, 0, 0.5);
       --preview-overlay: rgba(0, 0, 0, 0.6);
       --search-active-bg: rgba(220, 38, 38, 0.06);
@@ -70,12 +69,13 @@
         --bg-selected: #f5e0e0;
         --border-color: #c5c5c3;
         --text-primary: #1a1a1b;
-        --text-secondary: #666;
-        --text-muted: #999;
-        --accent: #dc2626;
+        color-scheme: light;
+        --text-secondary: #414148;
+        --text-muted: #51515a;
+        --accent: #ac1d28;
         --accent-dim: #f5c6c6;
-        --success: #16a34a;
-        --warning: #ca8a04;
+        --success: #116631;
+        --warning: #805000;
         --modal-overlay: rgba(0, 0, 0, 0.5);
         --preview-overlay: rgba(0, 0, 0, 0.6);
         --search-active-bg: rgba(220, 38, 38, 0.06);
@@ -105,6 +105,11 @@
       outline-offset: 2px;
     }
 
+    ::selection {
+      background: var(--accent);
+      color: var(--bg-primary);
+    }
+
     body {
       background: var(--bg-primary);
       color: var(--text-primary);
@@ -119,7 +124,7 @@
     /* Layout */
     .app {
       display: grid;
-      grid-template-rows: auto 1fr auto;
+      grid-template-rows: auto minmax(0, 1fr) auto;
       height: 100vh;
       width: 100vw;
       overflow: hidden;
@@ -127,33 +132,36 @@
 
     /* Header */
     header {
-      padding: 12px 16px 10px;
+      padding: 8px 14px;
       border-bottom: 1px solid var(--border-color);
-      display: grid;
-      grid-template-rows: auto auto;
-      gap: 8px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
       background: var(--bg-secondary);
       min-width: 0;
     }
 
-    .header-top {
+    .header-actions {
       display: flex;
       align-items: center;
-      justify-content: space-between;
       gap: 10px;
       min-width: 0;
+      margin-left: auto;
+      flex: 0 1 auto;
     }
 
     .logo {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       min-width: 0;
+      flex: 0 0 auto;
     }
 
     .logo-icon {
-      width: 32px;
-      height: 32px;
+      width: 26px;
+      height: 26px;
       border-radius: 4px;
       object-fit: contain;
     }
@@ -161,8 +169,8 @@
     .logo-text {
       font-family: var(--font-sans);
       font-weight: 600;
-      font-size: 18px;
-      letter-spacing: -0.5px;
+      font-size: 16px;
+      letter-spacing: -0.4px;
       white-space: nowrap;
     }
 
@@ -174,9 +182,11 @@
       gap: 6px;
       min-width: 0;
       position: relative;
+      flex: 1 1 360px;
     }
 
     .tab-shift {
+      visibility: hidden;
       width: 24px;
       height: 24px;
       border-radius: 999px;
@@ -196,6 +206,7 @@
     }
 
     .tab-shift.visible {
+      visibility: visible;
       opacity: 1;
       pointer-events: auto;
       transform: scale(1);
@@ -217,7 +228,7 @@
       -ms-overflow-style: none;
       scroll-behavior: smooth;
       scroll-snap-type: x mandatory;
-      padding: 2px 0;
+      padding: 4px;
     }
 
     .nav-tabs::-webkit-scrollbar {
@@ -225,7 +236,7 @@
     }
 
     .nav-tab {
-      padding: 7px 13px;
+      padding: 6px 12px;
       background: transparent;
       border: 1px solid transparent;
       border-radius: 999px;
@@ -238,26 +249,11 @@
       transform-origin: center;
       white-space: nowrap;
       scroll-snap-align: center;
-      opacity: 0.85;
+      font-weight: 500;
     }
 
-    .nav-tab.rolodex-active {
-      transform: translateY(0) scale(1);
-      opacity: 1;
-    }
-
-    .nav-tab.rolodex-before {
-      transform: translateX(-2px) scale(0.94) rotateY(14deg);
-      opacity: 0.72;
-    }
-
-    .nav-tab.rolodex-after {
-      transform: translateX(2px) scale(0.94) rotateY(-14deg);
-      opacity: 0.72;
-    }
-
-    .nav-tab.rolodex-far {
-      opacity: 0.56;
+    .nav-tab:not(.active) {
+      transform: scale(0.98);
     }
 
     .nav-tab:hover {
@@ -266,8 +262,8 @@
     }
 
     .nav-tab.active {
-      background: var(--bg-tertiary);
-      border-color: var(--border-color);
+      background: var(--bg-selected);
+      border-color: var(--accent-dim);
       color: var(--text-primary);
     }
 
@@ -276,7 +272,7 @@
       padding: 2px 6px;
       background: var(--bg-hover);
       border-radius: 10px;
-      font-size: 10px;
+      font-size: 11px;
       color: var(--text-muted);
     }
 
@@ -287,10 +283,10 @@
 
     .stats {
       display: flex;
-      gap: 12px;
+      gap: 10px;
       flex-wrap: wrap;
       justify-content: flex-end;
-      font-size: 12px;
+      font-size: 11px;
       color: var(--text-secondary);
       min-width: 0;
     }
@@ -298,12 +294,32 @@
     .stat {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
     }
 
     .stat-value {
+      font-variant-numeric: tabular-nums;
       color: var(--text-primary);
       font-weight: 600;
+    }
+
+    .header-button {
+      border: 1px solid var(--border-color);
+      background: var(--bg-tertiary);
+      color: var(--text-secondary);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+      transition: color 0.15s, border-color 0.15s, background 0.15s;
+      white-space: nowrap;
+    }
+
+    .header-button:hover {
+      color: var(--text-primary);
+      border-color: var(--accent);
+      background: var(--bg-hover);
     }
 
     /* Main content */
@@ -317,6 +333,7 @@
 
     /* Video list wrapper - needed for proper scroll containment */
     .video-list-wrapper {
+      padding-top: 10px;
       display: flex;
       flex-direction: column;
       min-height: 0; /* Critical: allows flex child to shrink and scroll */
@@ -359,8 +376,13 @@
     }
 
     .video-item.focused {
-      outline: 1px solid var(--accent);
-      outline-offset: -1px;
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+
+    .video-item.focused .video-index {
+      color: var(--accent);
+      font-weight: 700;
     }
 
     .video-item.delete-queued {
@@ -401,8 +423,8 @@
     }
 
     .video-title {
-      font-size: 13px;
-      font-weight: 500;
+      font-size: 15px;
+      font-weight: 600;
       white-space: normal;
       overflow: hidden;
       display: -webkit-box;
@@ -415,7 +437,8 @@
     }
 
     .video-channel {
-      font-size: 11px;
+      font-size: 12px;
+      font-family: var(--font-sans);
       color: var(--text-secondary);
       white-space: normal;
       overflow: hidden;
@@ -431,7 +454,7 @@
       display: flex;
       align-items: center;
       gap: 7px;
-      font-size: 10px;
+      font-size: 11px;
       text-transform: uppercase;
       letter-spacing: 0.35px;
       color: var(--warning);
@@ -505,7 +528,7 @@
     }
 
     .unavailable-indicator {
-      font-size: 10px;
+      font-size: 11px;
       border: 1px solid rgba(255, 68, 68, 0.45);
       border-radius: 999px;
       padding: 1px 6px;
@@ -553,7 +576,7 @@
 
     .video-item.fully-watched .video-title,
     .video-item.fully-watched .video-channel {
-      opacity: 0.6;
+      color: var(--text-muted);
     }
 
     .video-item.unavailable .video-title {
@@ -677,14 +700,14 @@
       padding: 2px 6px;
       border-radius: 2px;
       margin-right: 12px;
-      font-size: 10px;
+      font-size: 11px;
       background: var(--bg-tertiary);
       color: var(--text-muted);
     }
 
     .mode-indicator.visual {
       background: var(--accent);
-      color: white;
+      color: var(--bg-primary);
     }
 
     /* Sidebar */
@@ -701,7 +724,7 @@
     }
 
     .sidebar-section h3 {
-      font-size: 10px;
+      font-size: 11px;
       text-transform: uppercase;
       letter-spacing: 1px;
       color: var(--text-muted);
@@ -725,7 +748,7 @@
     }
 
     .shortcut-category-title {
-      font-size: 9px;
+      font-size: 11px;
       text-transform: uppercase;
       letter-spacing: 0.5px;
       color: var(--text-muted);
@@ -737,8 +760,31 @@
       display: flex;
       align-items: center;
       gap: 4px;
-      font-size: 11px;
+      font-size: 12px;
       margin-bottom: 4px;
+    }
+
+    button.shortcut {
+      width: 100%;
+      border: 1px solid transparent;
+      background: transparent;
+      color: inherit;
+      font-family: var(--font-mono);
+      text-align: left;
+      padding: 2px 3px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    button.shortcut:hover,
+    button.shortcut:focus-visible {
+      background: var(--bg-hover);
+      border-color: var(--border-color);
+    }
+
+    button.shortcut:hover .shortcut-desc,
+    button.shortcut:focus-visible .shortcut-desc {
+      color: var(--text-primary);
     }
 
     .shortcut:last-child {
@@ -755,7 +801,7 @@
       background: var(--bg-tertiary);
       border: 1px solid var(--border-color);
       border-radius: 2px;
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 500;
       color: var(--text-primary);
     }
@@ -801,7 +847,7 @@
       background: var(--bg-tertiary);
       border: 1px solid var(--border-color);
       border-radius: 2px;
-      font-size: 10px;
+      font-size: 11px;
       color: var(--text-muted);
     }
 
@@ -839,19 +885,22 @@
       align-items: center;
     }
 
-    .theme-indicator {
-      font-size: 10px;
+    .theme-indicator, #open-help {
+      background: transparent;
+      border: none;
+      font: inherit;
+      min-height: 30px;
       text-transform: uppercase;
       letter-spacing: 0.5px;
       color: var(--text-muted);
       cursor: pointer;
       padding: 2px 6px;
-      border-radius: 2px;
-      transition: color 0.15s;
+      border-radius: 4px;
     }
 
-    .theme-indicator:hover {
-      color: var(--text-secondary);
+    .theme-indicator:hover, #open-help:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
     }
 
     /* Modal */
@@ -878,14 +927,56 @@
       border: 1px solid var(--border-color);
       border-radius: 8px;
       padding: 20px;
-      min-width: 400px;
-      max-width: 500px;
+      width: min(500px, 94vw);
+      min-width: 0;
+      max-height: 90vh;
+      overflow: auto;
+      overflow-wrap: anywhere;
       transform: scale(0.95);
       transition: transform 0.15s;
     }
 
     .modal-overlay.visible .modal {
       transform: scale(1);
+    }
+
+    dialog.modal {
+      margin: auto;
+      transform: none;
+      color: var(--text-primary);
+    }
+
+    .input-hint, .playlist-hint {
+      margin-bottom: 10px;
+      color: var(--text-secondary);
+      font-size: 12px;
+    }
+    dialog.modal::backdrop { background: var(--modal-overlay); }
+    #organizer { width: min(820px, 94vw); }
+    #organizer .queue {
+      height: 40vh;
+      overflow: auto;
+      padding: 12px;
+      margin-bottom: 14px;
+      background: var(--bg-primary);
+      border-radius: 4px;
+      font: 13px/1.7 var(--font-mono);
+      white-space: pre-wrap;
+      user-select: text;
+    }
+    #organizer .queue-row { padding: 5px 0; }
+    #organizer .queue-row + .queue-row { border-top: 1px solid var(--border-color); }
+    #organizer [role="alert"] { color: var(--text-primary); font-weight: bold; }
+    #organizer textarea { resize: vertical; }
+    #organizer .confirm-buttons { flex-wrap: wrap; }
+    #organizer button:disabled { opacity: .5; cursor: default; }
+    #help-modal { width: min(640px, 94vw); }
+    #close-help { float: right; margin: 0 0 8px 12px; }
+    .help-columns {
+      clear: both;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+      gap: 16px;
     }
 
     .modal h2 {
@@ -943,7 +1034,7 @@
     .playlist-key.assigned {
       background: var(--accent);
       border-color: var(--accent);
-      color: white;
+      color: var(--bg-primary);
       font-weight: 600;
     }
 
@@ -983,6 +1074,7 @@
     }
 
     .search-input {
+      caret-color: var(--accent);
       width: 100%;
       padding: 10px 12px;
       background: var(--bg-tertiary);
@@ -997,6 +1089,8 @@
 
     .search-input:focus {
       border-color: var(--accent);
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
     }
 
     .search-input::placeholder {
@@ -1009,20 +1103,11 @@
       background: var(--search-active-bg);
     }
 
-    .search-container.active::before {
-      content: 'Filtering';
-      position: absolute;
-      right: 16px;
-      top: 50%;
-      transform: translateY(-50%);
-      font-size: 10px;
-      color: var(--accent);
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-
     /* Empty state */
     .empty-state {
+      padding: 40px 16px;
+      text-align: center;
+      overflow-wrap: anywhere;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -1056,6 +1141,7 @@
       position: fixed;
       bottom: 60px;
       right: 24px;
+      max-width: min(480px, calc(100vw - 48px));
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -1076,7 +1162,7 @@
       font-size: 12px;
       animation: slideIn 0.2s ease-out;
       position: relative;
-      white-space: nowrap;
+      overflow-wrap: anywhere;
       --toast-progress-color: var(--border-color);
       --toast-border-angle: -90deg;
       box-shadow: inset 0 0 0 1px var(--border-color);
@@ -1297,7 +1383,7 @@
 
     .btn-unsub:hover {
       background: var(--accent);
-      color: white;
+      color: var(--bg-primary);
     }
 
     .btn-similar {
@@ -1430,7 +1516,7 @@
 
     .btn-confirm {
       padding: 8px 16px;
-      background: var(--accent);
+      background: #b91c1c;
       border: none;
       border-radius: 4px;
       color: white;
@@ -1505,8 +1591,16 @@
 
     @media (max-width: 760px) {
       header {
-        padding: 8px 8px 7px;
+        padding: 8px;
         gap: 6px;
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+      }
+
+      .header-actions {
+        width: 100%;
+        justify-content: flex-end;
+        margin-left: 0;
       }
 
       .logo {
@@ -1525,21 +1619,29 @@
       .stats {
         gap: 8px;
         row-gap: 3px;
-        font-size: 10px;
+        font-size: 11px;
+        justify-content: flex-start;
       }
 
       .stat {
         gap: 4px;
       }
 
+      .header-button {
+        padding: 5px 10px;
+        font-size: 11px;
+      }
+
       .tab-strip-wrap {
-        grid-template-columns: 20px 1fr 20px;
+        grid-row: 2;
+        grid-column: 1 / -1;
+        grid-template-columns: 28px minmax(0, 1fr) 28px;
       }
 
       .tab-shift {
-        width: 20px;
-        height: 20px;
-        font-size: 12px;
+        width: 28px;
+        height: 28px;
+        font-size: 16px;
       }
 
       .nav-tab {
@@ -1567,10 +1669,6 @@
         padding: 8px 10px;
       }
 
-      .search-container.active::before {
-        display: none;
-      }
-
       .video-list-container {
         padding: 4px;
       }
@@ -1582,7 +1680,7 @@
       }
 
       .video-index {
-        font-size: 10px;
+        font-size: 11px;
       }
 
       .thumbnail-wrapper {
@@ -1591,13 +1689,13 @@
       }
 
       .video-title {
-        font-size: 12px;
+        font-size: 14px;
       }
 
       .video-channel,
       .video-meta,
       .video-duration {
-        font-size: 10px;
+        font-size: 11px;
       }
 
       .video-duration {
@@ -1626,7 +1724,7 @@
       }
 
       .playlist-info .playlist-count {
-        font-size: 10px;
+        font-size: 11px;
       }
 
       .channel-item {
@@ -1647,7 +1745,7 @@
 
       footer {
         padding: 6px 8px;
-        font-size: 10px;
+        font-size: 11px;
       }
 
       .mode-indicator {
@@ -1679,8 +1777,22 @@
         -webkit-line-clamp: 2;
       }
 
-      .selection-info {
-        display: none;
+      .video-meta {
+        flex-direction: column;
+        align-items: flex-end;
+      }
+
+      .modal { padding: 14px; }
+      .header-button { min-height: 30px; }
+      .selection-info { flex-shrink: 0; }
+      .mode-indicator { white-space: normal; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+        scroll-behavior: auto !important;
       }
     }
 
@@ -1964,7 +2076,7 @@
     }
 
     .channel-video-duration {
-      font-size: 10px;
+      font-size: 11px;
       color: var(--text-muted);
       margin-top: 4px;
     }
@@ -1981,9 +2093,11 @@
       color: var(--text-muted);
       font-size: 11px;
       margin-bottom: 8px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
     }
 
-    .help-section-title.with-margin-top {
+    .shortcuts + .help-section-title {
       margin: 16px 0 8px;
     }
 
@@ -2045,7 +2159,7 @@
     }
 
     .btn-danger {
-      background: var(--accent);
+      background: #b91c1c;
       color: white;
     }
 
@@ -2059,30 +2173,15 @@
 <body tabindex="-1">
   <div class="app">
     <header>
-      <div class="header-top">
-        <div class="logo">
-          <img class="logo-icon" src="icons/icon48.png" alt="NuTube">
-          <span class="logo-text">NuTube</span>
-        </div>
-        <div class="stats">
-          <div class="stat">
-            <span id="video-count-label">Videos:</span>
-            <span class="stat-value" id="video-count">-</span>
-          </div>
-          <div class="stat">
-            <span>Selected:</span>
-            <span class="stat-value" id="selected-count">0</span>
-          </div>
-          <div class="stat">
-            <span class="hide-watched-indicator" id="hide-watched-indicator">Hiding watched</span>
-          </div>
-        </div>
+      <div class="logo">
+        <img class="logo-icon" src="icons/icon48.png" alt="">
+        <span class="logo-text">NuTube</span>
       </div>
       <div class="tab-strip-wrap">
         <button class="tab-shift tab-shift-before" id="tab-shift-before" type="button" aria-label="Scroll tabs left">&#x2039;</button>
-        <nav class="nav-tabs" id="tab-strip">
+        <nav class="nav-tabs" id="tab-strip" aria-label="Library">
           <button class="nav-tab" data-tab="playlists" id="tab-playlists">
-            Playlists
+            Playlists<span class="tab-count" id="playlists-count">-</span>
           </button>
           <button class="nav-tab active" data-tab="watchlater" id="tab-watchlater">
             Watch Later<span class="tab-count" id="watchlater-count">-</span>
@@ -2096,6 +2195,24 @@
         </nav>
         <button class="tab-shift tab-shift-after" id="tab-shift-after" type="button" aria-label="Scroll tabs right">&#x203A;</button>
       </div>
+      <div class="header-actions">
+        <div class="stats">
+          <div class="stat">
+            <span id="video-count-label">Videos:</span>
+            <span class="stat-value" id="video-count">-</span>
+          </div>
+          <div class="stat">
+            <span>Selected:</span>
+            <span class="stat-value" id="selected-count">0</span>
+          </div>
+          <div class="stat">
+            <span class="hide-watched-indicator" id="hide-watched-indicator">Hiding watched</span>
+          </div>
+        </div>
+        <button class="header-button" id="open-settings" type="button" aria-label="Open settings">
+          Settings
+        </button>
+      </div>
     </header>
 
     <main>
@@ -2106,16 +2223,18 @@
           <span class="breadcrumb-current" id="breadcrumb-name"></span>
         </div>
         <div class="search-container">
-          <input 
-            type="text" 
-            class="search-input" 
+          <input
+            type="search"
+            class="search-input"
             id="search-input"
-            placeholder="/ to search..."
+            aria-label="Search current list"
+            aria-keyshortcuts="/"
+            placeholder="Search this list  (/)"
             autocomplete="off"
           >
         </div>
         <div class="video-list-container" id="video-list-container">
-          <div class="loading" id="loading">
+          <div class="loading" id="loading" role="status">
             <div class="spinner"></div>
             <span id="loading-text">Loading...</span>
           </div>
@@ -2147,9 +2266,9 @@
         <div class="status-message" id="status-message">Ready</div>
       </div>
       <div class="selection-info" id="selection-info">
-        <span class="theme-indicator" id="theme-indicator">auto</span>
+        <button class="theme-indicator" id="theme-indicator" type="button" title="Cycle theme">auto</button>
         <span style="margin: 0 8px; color: var(--text-muted);">&middot;</span>
-        <span class="key">?</span> Help
+        <button id="open-help" type="button" aria-label="Keyboard shortcuts" aria-keyshortcuts="?" aria-haspopup="dialog"><span class="key">?</span> Help</button>
       </div>
     </footer>
   </div>
@@ -2164,63 +2283,10 @@
   </div>
 
   <!-- Help Modal -->
-  <div class="modal-overlay" id="help-modal">
-    <div class="modal" style="min-width: 500px;">
-      <h2>Keyboard Shortcuts</h2>
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px;">
-        <div>
-          <h4 class="help-section-title">NAVIGATION</h4>
-          <div class="shortcuts">
-            <div class="shortcut"><span class="key">j</span><span class="key">↓</span><span class="shortcut-desc">Move down</span></div>
-            <div class="shortcut"><span class="key">k</span><span class="key">↑</span><span class="shortcut-desc">Move up</span></div>
-            <div class="shortcut"><span class="key">gg</span><span class="shortcut-desc">Go to top</span></div>
-            <div class="shortcut"><span class="key">G</span><span class="shortcut-desc">Go to bottom</span></div>
-            <div class="shortcut"><span class="key">/</span><span class="shortcut-desc">Search</span></div>
-          </div>
-          <h4 class="help-section-title with-margin-top">SELECTION</h4>
-          <div class="shortcuts">
-            <div class="shortcut"><span class="key">Space</span><span class="shortcut-desc">Select / Toggle WL</span></div>
-            <div class="shortcut"><span class="key">v</span><span class="shortcut-desc">Visual mode</span></div>
-            <div class="shortcut"><span class="key">Ctrl+A</span><span class="shortcut-desc">Select all</span></div>
-            <div class="shortcut"><span class="key">Esc</span><span class="shortcut-desc">Clear selection</span></div>
-          </div>
-        </div>
-        <div>
-          <h4 class="help-section-title">ACTIONS (ALL TABS)</h4>
-          <div class="shortcuts">
-            <div class="shortcut"><span class="key">x</span><span class="key">d</span><span class="key">Del</span><span class="shortcut-desc">Delete / Remove</span></div>
-            <div class="shortcut"><span class="key">z</span><span class="shortcut-desc">Undo</span></div>
-            <div class="shortcut"><span class="key">Ctrl+↑</span><span class="shortcut-desc">Move video up *</span></div>
-            <div class="shortcut"><span class="key">Ctrl+↓</span><span class="shortcut-desc">Move video down *</span></div>
-            <div class="shortcut"><span class="key">t</span><span class="shortcut-desc">Move to top *</span></div>
-            <div class="shortcut"><span class="key">b</span><span class="shortcut-desc">Move to bottom *</span></div>
-            <div class="shortcut"><span class="key">m</span><span class="shortcut-desc">Move to playlist *</span></div>
-            <div class="shortcut"><span class="key">1-9</span><span class="shortcut-desc">Quick move *</span></div>
-          </div>
-          <h4 class="help-section-title with-margin-top">PLAYLISTS TAB</h4>
-          <div class="shortcuts">
-            <div class="shortcut"><span class="key">n</span><span class="shortcut-desc">New playlist ‡</span></div>
-            <div class="shortcut"><span class="key">Shift+R</span><span class="shortcut-desc">Rename playlist ‡</span></div>
-            <div class="shortcut"><span class="key">Shift+S</span><span class="shortcut-desc">Sort playlists ‡</span></div>
-          </div>
-          <h4 class="help-section-title with-margin-top">OTHER</h4>
-          <div class="shortcuts">
-            <div class="shortcut"><span class="key">Tab</span><span class="shortcut-desc">Switch tabs</span></div>
-            <div class="shortcut"><span class="key">r</span><span class="shortcut-desc">Refresh</span></div>
-            <div class="shortcut"><span class="key">w</span><span class="shortcut-desc">Add to Watch Later</span></div>
-            <div class="shortcut"><span class="key">Enter</span><span class="shortcut-desc">Open in YouTube</span></div>
-            <div class="shortcut"><span class="key">T</span><span class="shortcut-desc">Cycle theme</span></div>
-            <div class="shortcut"><span class="key">?</span><span class="shortcut-desc">Toggle help</span></div>
-          </div>
-          <div style="margin-top: 12px; font-size: 11px; color: var(--text-secondary); line-height: 1.4;">
-            <div>* Watch Later & Playlist videos only</div>
-            <div>‡ Playlist list view only</div>
-          </div>
-        </div>
-      </div>
-      <div class="modal-close">Press <span class="key">?</span> or <span class="key">Esc</span> to close</div>
-    </div>
-  </div>
+  <dialog class="modal" id="help-modal" aria-labelledby="help-title">
+    <button id="close-help" type="button" class="header-button" autofocus>Close</button>
+    <div class="help-content"></div>
+  </dialog>
 
   <!-- Suggestions Modal -->
   <div class="modal-overlay" id="suggestions-modal">
@@ -2233,7 +2299,7 @@
 
   <!-- Confirm Modal -->
   <div class="modal-overlay" id="confirm-modal">
-    <div class="modal" style="min-width: 350px;">
+    <div class="modal">
       <h2 id="confirm-title">Confirm</h2>
       <p id="confirm-message" style="color: var(--text-secondary); margin: 16px 0;"></p>
       <div class="confirm-buttons">
@@ -2264,7 +2330,7 @@
       <div class="channel-preview-header">
         <div class="channel-preview-banner" id="channel-preview-banner"></div>
         <div class="channel-preview-info">
-          <img class="channel-preview-avatar" id="channel-preview-avatar" src="" alt="">
+          <img class="channel-preview-avatar" id="channel-preview-avatar" src="icons/icon128.png" alt="">
           <div class="channel-preview-meta">
             <div class="channel-preview-name" id="channel-preview-name"></div>
             <div class="channel-preview-stats" id="channel-preview-stats"></div>
@@ -2289,7 +2355,7 @@
   </div>
 
   <!-- Toast Container -->
-  <div class="toast-container" id="toast-container"></div>
+  <div class="toast-container" id="toast-container" role="status"></div>
 
   <!-- Context Menu -->
   <div class="context-menu" id="context-menu">

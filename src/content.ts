@@ -40,8 +40,11 @@
  */
 
 import { MessageType } from './types';
+import { playlistAccess, playlistVideoCount, readPlaylist } from './playlist';
+import { findVideoCountInObject, readCatalog, type Playlist } from './catalog';
+import { saveOrder } from './order';
+import { enqueuePlaylistMutation, fetchWithRetry } from './requests';
 import {
-  parseVideoItem,
   parseSubscriptionVideoItem,
   parseLockupViewModel,
   parseRelativeTime,
@@ -84,13 +87,6 @@ interface Channel {
   lastUploadTimestamp?: number; // Computed timestamp for activity indicator
 }
 
-interface Playlist {
-  id: string;
-  title: string;
-  videoCount: number;
-  thumbnail?: string;
-}
-
 interface InnerTubeContext {
   client: {
     clientName: string;
@@ -106,14 +102,8 @@ interface NuTubeSettings {
 
 const DEFAULT_CLIENT_VERSION = '2.20250109.00.00';
 const DEFAULT_CLIENT_NAME = 'WEB';
-const DEFAULT_RETRIES = 2;
-const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 
 let cachedSettings: { value: NuTubeSettings; fetchedAt: number } | null = null;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
 
 async function getSettings(): Promise<NuTubeSettings> {
   const now = Date.now();
@@ -200,27 +190,8 @@ function buildContext(): InnerTubeContext {
   };
 }
 
-// YouTube playlist mutations are stateful and can conflict when fired in parallel.
-// Queue writes per playlist so rapid deletes/reorders don't stomp on each other.
-const playlistMutationQueues = new Map<string, Promise<void>>();
-
-async function enqueuePlaylistMutation<T>(playlistId: string, task: () => Promise<T>): Promise<T> {
-  const previous = playlistMutationQueues.get(playlistId) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(task);
-  const settled = next.then(() => undefined, () => undefined);
-  playlistMutationQueues.set(playlistId, settled);
-
-  try {
-    return await next;
-  } finally {
-    if (playlistMutationQueues.get(playlistId) === settled) {
-      playlistMutationQueues.delete(playlistId);
-    }
-  }
-}
-
 // Make authenticated InnerTube API request
-async function innertubeRequest(endpoint: string, body: object): Promise<any> {
+async function innertubeRequest(endpoint: string, body: object, retries?: number): Promise<any> {
   const sapisid = getSapisidCookie();
 
   if (!sapisid) {
@@ -234,85 +205,36 @@ async function innertubeRequest(endpoint: string, body: object): Promise<any> {
 
   const context = buildContext();
   const settings = await getSettings();
-  const maxRetries = Math.max(0, settings.operationRetries ?? DEFAULT_RETRIES);
-
-  for (let attempt = 0; ; attempt += 1) {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': authHeader,
-        'X-Origin': origin,
-        'X-Youtube-Client-Name': '1',
-        'X-Youtube-Client-Version': context.client.clientVersion,
-      },
-      body: JSON.stringify({
-        context,
-        ...body,
-      }),
-      credentials: 'include',
-    });
-
-    if (response.ok) {
-      return response.json();
-    }
-
-    const shouldRetry = RETRYABLE_STATUS_CODES.has(response.status) && attempt < maxRetries;
-    if (!shouldRetry) {
-      if (response.status === 401 || response.status === 403) {
-        throw new Error('YouTube authentication expired. Refresh youtube.com and try again.');
-      }
-      throw new Error(`InnerTube API error: ${response.status}`);
-    }
-
-    const jitter = Math.floor(Math.random() * 150);
-    const backoffMs = 400 * (2 ** attempt) + jitter;
-    debugLog(`Retrying ${endpoint} after ${response.status} (${attempt}/${maxRetries}) in ${backoffMs}ms`);
-    await sleep(backoffMs);
+  const response = await fetchWithRetry(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': authHeader,
+      'X-Origin': origin,
+      'X-Youtube-Client-Name': '1',
+      'X-Youtube-Client-Version': context.client.clientVersion,
+    },
+    body: JSON.stringify({ context, ...body }),
+    credentials: 'include',
+  }, retries ?? settings.operationRetries);
+  if (response.ok) return response.json();
+  if (response.status === 429) {
+    const retry = response.headers.get('Retry-After');
+    throw new Error('YouTube rate limit. Stop and try later.' + (retry ? ' Retry-After: ' + retry : ''));
   }
+  if (response.status === 401 || response.status === 403) {
+    throw new Error('YouTube authentication expired. Refresh youtube.com and try again.');
+  }
+  throw new Error(`InnerTube API error: ${response.status}`);
 }
 
-// Shared helper: fetch videos from any playlist by browse ID
-async function fetchPlaylistVideos(browseId: string): Promise<Video[]> {
-  const videos: Video[] = [];
-  let continuation: string | null = null;
+function fetchPlaylistVideos(browseId: string): Promise<Video[]> {
+  return readPlaylist(browseId, body => innertubeRequest('browse', body));
+}
 
-  const initialData = await innertubeRequest('browse', {
-    browseId,
-  });
-
-  const contents = initialData.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents?.[0]?.playlistVideoListRenderer?.contents || [];
-
-  for (const item of contents) {
-    if (item.playlistVideoRenderer) {
-      const video = parseVideoItem(item);
-      if (video) videos.push(video);
-    }
-    if (item.continuationItemRenderer) {
-      continuation = item.continuationItemRenderer.continuationEndpoint?.continuationCommand?.token;
-    }
-  }
-
-  while (continuation) {
-    const contData = await innertubeRequest('browse', {
-      continuation,
-    });
-
-    const contContents = contData.onResponseReceivedActions?.[0]?.appendContinuationItemsAction?.continuationItems || [];
-    continuation = null;
-
-    for (const item of contContents) {
-      if (item.playlistVideoRenderer) {
-        const video = parseVideoItem(item);
-        if (video) videos.push(video);
-      }
-      if (item.continuationItemRenderer) {
-        continuation = item.continuationItemRenderer.continuationEndpoint?.continuationCommand?.token;
-      }
-    }
-  }
-
-  return videos;
+// Reordering gets a fresh, complete snapshot and never retries a rejected request.
+function readOrder() {
+  return readPlaylist('VLWL', body => innertubeRequest('browse', body, 0), true);
 }
 
 // Fetch Watch Later playlist
@@ -323,112 +245,6 @@ async function getWatchLater(): Promise<Video[]> {
 // Fetch videos from a specific playlist
 async function getPlaylistVideos(playlistId: string): Promise<Video[]> {
   return fetchPlaylistVideos('VL' + playlistId);
-}
-
-// Extract video count from playlist lockupViewModel
-function extractPlaylistVideoCount(lockup: any): number {
-  // Try multiple paths where video count might be stored
-
-  // Path 1: Look in contentImage overlays (similar to video duration)
-  const overlays = lockup.contentImage?.collectionThumbnailViewModel?.overlays ||
-                   lockup.contentImage?.thumbnailViewModel?.overlays ||
-                   [];
-
-  for (const overlay of overlays) {
-    // Check thumbnailOverlayBadgeViewModel
-    const badges = overlay.thumbnailOverlayBadgeViewModel?.thumbnailBadges || [];
-    for (const badge of badges) {
-      const text = badge.thumbnailBadgeViewModel?.text || '';
-      const match = text.match(/(\d+)\s*video/i);
-      if (match) {
-        return parseInt(match[1], 10);
-      }
-    }
-
-    // Check thumbnailBottomOverlayViewModel
-    const bottomBadges = overlay.thumbnailBottomOverlayViewModel?.badges || [];
-    for (const badge of bottomBadges) {
-      const text = badge.thumbnailBadgeViewModel?.text || '';
-      const match = text.match(/(\d+)\s*video/i);
-      if (match) {
-        return parseInt(match[1], 10);
-      }
-    }
-  }
-
-  // Path 2: Look in contentImage.collectionThumbnailViewModel.stackedThumbnails or similar
-  const collectionThumb = lockup.contentImage?.collectionThumbnailViewModel;
-  if (collectionThumb) {
-    // Sometimes video count is in accessibility text
-    const accessibilityText = collectionThumb.accessibility?.accessibilityData?.label || '';
-    const match = accessibilityText.match(/(\d+)\s*video/i);
-    if (match) {
-      return parseInt(match[1], 10);
-    }
-  }
-
-  // Path 3: Deep search through entire lockup for any "X videos" text
-  const videoCountFromDeepSearch = findVideoCountInObject(lockup);
-  if (videoCountFromDeepSearch > 0) {
-    return videoCountFromDeepSearch;
-  }
-
-  return 0;
-}
-
-function extractPlaylistThumbnail(lockup: any): string {
-  if (!lockup || typeof lockup !== 'object') return '';
-
-  const imageCandidates = [
-    lockup.contentImage?.collectionThumbnailViewModel?.primaryThumbnail?.thumbnailViewModel?.image?.sources,
-    lockup.contentImage?.collectionThumbnailViewModel?.stackedThumbnails?.[0]?.thumbnailViewModel?.image?.sources,
-    lockup.contentImage?.thumbnailViewModel?.image?.sources,
-    lockup.collectionThumbnailViewModel?.primaryThumbnail?.thumbnailViewModel?.image?.sources,
-    lockup.collectionThumbnailViewModel?.stackedThumbnails?.[0]?.thumbnailViewModel?.image?.sources,
-  ];
-
-  for (const sources of imageCandidates) {
-    const url = sources?.[0]?.url;
-    if (url) {
-      return url;
-    }
-  }
-
-  return '';
-}
-
-// Recursively search object for video count text
-function findVideoCountInObject(obj: any, visited = new WeakSet()): number {
-  if (!obj || typeof obj !== 'object') return 0;
-  if (visited.has(obj)) return 0;
-  visited.add(obj);
-
-  // Check if this object has a text/content property with video count
-  for (const key of ['text', 'content', 'simpleText', 'label']) {
-    const value = obj[key];
-    if (typeof value === 'string') {
-      const match = value.match(/(\d+)\s*video/i);
-      if (match) {
-        debugLog(`Found video count in ${key}:`, value);
-        return parseInt(match[1], 10);
-      }
-    }
-  }
-
-  // Recursively search
-  if (Array.isArray(obj)) {
-    for (const item of obj) {
-      const count = findVideoCountInObject(item, visited);
-      if (count > 0) return count;
-    }
-  } else {
-    for (const key of Object.keys(obj)) {
-      const count = findVideoCountInObject(obj[key], visited);
-      if (count > 0) return count;
-    }
-  }
-
-  return 0;
 }
 
 /**
@@ -566,137 +382,11 @@ async function addToWatchLater(videoId: string): Promise<{ success: boolean; err
   }
 }
 
-// Helper to recursively find playlists in YouTube's nested structure
-function findPlaylistsInObject(obj: any, playlists: Playlist[], visited = new WeakSet()): void {
-  if (!obj || typeof obj !== 'object') return;
-  if (visited.has(obj)) return;
-  visited.add(obj);
-
-  // Check for lockupViewModel (new YouTube structure)
-  if (obj.lockupViewModel) {
-    const lockup = obj.lockupViewModel;
-    const contentId = lockup.contentId;
-    const metadata = lockup.metadata?.lockupMetadataViewModel;
-    const title = metadata?.title?.content;
-
-    debugLog('Found lockupViewModel:', {
-      contentId,
-      contentType: lockup.contentType,
-      title,
-      hasMetadata: !!metadata,
-      metadataKeys: metadata ? Object.keys(metadata) : [],
-    });
-
-    if (contentId && title && !contentId.startsWith('WL') && contentId !== 'LL') {
-      // Check if it's a playlist by looking at the contentType or by the thumbnail structure
-      const isPlaylist = lockup.contentType === 'LOCKUP_CONTENT_TYPE_PLAYLIST' ||
-                        obj.collectionThumbnailViewModel ||
-                        lockup.rendererContext?.commandContext?.onTap?.innertubeCommand?.browseEndpoint?.browseId?.startsWith('VL');
-
-      debugLog('isPlaylist check:', { isPlaylist, contentType: lockup.contentType });
-
-      if (isPlaylist && !playlists.find(p => p.id === contentId)) {
-        // First try to extract video count from contentImage overlays (like video duration badges)
-        let videoCount = extractPlaylistVideoCount(lockup);
-        debugLog('Video count from overlays:', videoCount);
-
-        // Fallback: Extract video count from metadata rows (format: "42 videos" or similar)
-        if (videoCount === 0) {
-          const metadataRows = metadata?.metadata?.contentMetadataViewModel?.metadataRows || [];
-
-          for (const row of metadataRows) {
-            const parts = row.metadataParts || [];
-            for (const part of parts) {
-              const text = part.text?.content || '';
-              // Match patterns like "42 videos", "1 video", "No videos"
-              const videoMatch = text.match(/(\d+)\s*video/i);
-              if (videoMatch) {
-                videoCount = parseInt(videoMatch[1], 10);
-                debugLog('Found videoCount in metadata:', videoCount);
-                break;
-              }
-            }
-            if (videoCount > 0) break;
-          }
-        }
-
-        playlists.push({
-          id: contentId,
-          title: title,
-          videoCount,
-          thumbnail: extractPlaylistThumbnail(lockup),
-        });
-      }
-    }
-  }
-
-  // Check for gridPlaylistRenderer or playlistRenderer (old structure)
-  const renderer = obj.gridPlaylistRenderer || obj.playlistRenderer;
-  if (renderer?.playlistId && renderer.playlistId !== 'WL' && renderer.playlistId !== 'LL') {
-    if (!playlists.find(p => p.id === renderer.playlistId)) {
-      playlists.push({
-        id: renderer.playlistId,
-        title: renderer.title?.runs?.[0]?.text || renderer.title?.simpleText || 'Unknown',
-        videoCount: parseInt(renderer.videoCount || renderer.videoCountText?.runs?.[0]?.text || '0', 10),
-        thumbnail: renderer.thumbnail?.thumbnails?.[0]?.url,
-      });
-    }
-  }
-
-  // Recursively search arrays and objects
-  if (Array.isArray(obj)) {
-    for (const item of obj) {
-      findPlaylistsInObject(item, playlists, visited);
-    }
-  } else {
-    for (const key of Object.keys(obj)) {
-      findPlaylistsInObject(obj[key], playlists, visited);
-    }
-  }
-}
-
-// Fetch user's playlists
 async function getUserPlaylists(): Promise<Playlist[]> {
-  const playlists: Playlist[] = [];
-
-  // Try FElibrary first
-  const data = await innertubeRequest('browse', {
-    browseId: 'FElibrary',
-  });
-
-  debugLog('FElibrary response keys:', Object.keys(data || {}));
-
-  // Use recursive search to find playlists in the response
-  findPlaylistsInObject(data.contents, playlists);
-
-  // Also try the guide API as a fallback
-  try {
-    const guideData = await innertubeRequest('guide', {});
-    const guideItems = guideData.items || [];
-
-    for (const section of guideItems) {
-      const entries = section.guideCollapsibleSectionEntryRenderer?.expandableItems ||
-                      section.guideSectionRenderer?.items || [];
-      for (const entry of entries) {
-        const playlistEntry = entry.guideEntryRenderer;
-        if (playlistEntry?.navigationEndpoint?.browseEndpoint?.browseId?.startsWith('VL')) {
-          const playlistId = playlistEntry.navigationEndpoint.browseEndpoint.browseId.slice(2);
-          if (playlistId && playlistId !== 'WL' && playlistId !== 'LL' && !playlists.find(p => p.id === playlistId)) {
-            playlists.push({
-              id: playlistId,
-              title: playlistEntry.formattedTitle?.simpleText || playlistEntry.title?.simpleText || 'Unknown',
-              videoCount: 0,
-            });
-          }
-        }
-      }
-    }
-  } catch (e) {
-    console.warn('Could not fetch guide playlists:', e);
-  }
+  const playlists = await readCatalog(body => innertubeRequest('browse', body));
 
   // Fill in missing metadata from the individual playlist page when needed.
-  const playlistsNeedingDetails = playlists.filter(p => p.videoCount === 0 || !p.thumbnail);
+  const playlistsNeedingDetails = playlists.filter(p => !p.access || p.videoCount === 0 || !p.thumbnail);
   if (playlistsNeedingDetails.length > 0) {
     debugLog('Fetching individual playlist details for', playlistsNeedingDetails.length, 'playlists');
 
@@ -709,9 +399,10 @@ async function getUserPlaylists(): Promise<Playlist[]> {
           const playlistData = await innertubeRequest('browse', {
             browseId: `VL${playlist.id}`,
           });
+          playlist.access = playlistAccess(playlistData, playlist.id) ?? playlist.access;
 
           if (playlist.videoCount === 0) {
-            const videoCount = extractVideoCountFromPlaylistDetails(playlistData);
+            const videoCount = playlistVideoCount(playlistData) ?? findVideoCountInObject(playlistData);
             if (videoCount > 0) {
               playlist.videoCount = videoCount;
               debugLog('Got video count for', playlist.title, ':', videoCount);
@@ -733,62 +424,6 @@ async function getUserPlaylists(): Promise<Playlist[]> {
   }
 
   return playlists;
-}
-
-// Extract video count from individual playlist browse response
-function extractVideoCountFromPlaylistDetails(data: any): number {
-  // Try header -> playlistSidebarPrimaryInfoRenderer -> stats
-  const header = data?.header;
-
-  // Pattern 1: playlistHeaderRenderer (common for playlists)
-  const playlistHeader = header?.playlistHeaderRenderer;
-  if (playlistHeader) {
-    // Try stats array
-    const stats = playlistHeader.stats || [];
-    for (const stat of stats) {
-      const text = stat.runs?.[0]?.text || stat.simpleText || '';
-      const match = text.match(/(\d+)/);
-      if (match && text.toLowerCase().includes('video')) {
-        return parseInt(match[1], 10);
-      }
-      // Sometimes just the number is in runs, e.g., "42" followed by " videos"
-      if (match && stats.length > 0) {
-        const fullText = stats.map((s: any) =>
-          s.runs?.map((r: any) => r.text).join('') || s.simpleText || ''
-        ).join(' ');
-        const videoMatch = fullText.match(/(\d+)\s*video/i);
-        if (videoMatch) {
-          return parseInt(videoMatch[1], 10);
-        }
-      }
-    }
-
-    // Try numVideosText
-    const numVideosText = playlistHeader.numVideosText?.runs?.[0]?.text ||
-                          playlistHeader.numVideosText?.simpleText || '';
-    const numMatch = numVideosText.match(/(\d+)/);
-    if (numMatch) {
-      return parseInt(numMatch[1], 10);
-    }
-  }
-
-  // Pattern 2: Try sidebar
-  const sidebar = data?.sidebar?.playlistSidebarRenderer?.items || [];
-  for (const item of sidebar) {
-    const primaryInfo = item.playlistSidebarPrimaryInfoRenderer;
-    if (primaryInfo?.stats) {
-      for (const stat of primaryInfo.stats) {
-        const text = stat.runs?.map((r: any) => r.text).join('') || stat.simpleText || '';
-        const match = text.match(/(\d+)\s*video/i);
-        if (match) {
-          return parseInt(match[1], 10);
-        }
-      }
-    }
-  }
-
-  // Pattern 3: Deep search as fallback
-  return findVideoCountInObject(data);
 }
 
 function extractThumbnailFromPlaylistDetails(data: any): string {
@@ -861,6 +496,17 @@ async function createPlaylist(title: string): Promise<{ success: boolean; playli
     console.warn('Create playlist error:', e.message);
     return { success: false, error: e.message || String(e) };
   }
+}
+
+// Unsave the playlist for this account. Never fall back to deleting it.
+async function removeFromLibrary(playlistId: string) {
+  return enqueuePlaylistMutation(playlistId, async () => {
+    const result = await innertubeRequest('like/removelike', { target: { playlistId } }, 0);
+    if (result.error || result.alerts?.some((alert: any) => alert.alertRenderer?.type === 'ERROR')) {
+      throw new Error('YouTube rejected the library removal.');
+    }
+    return { success: true };
+  });
 }
 
 // Delete a playlist
@@ -1425,77 +1071,7 @@ function findVideosInChannelTab(obj: any, videos: Video[], continuation: { token
   }
 }
 
-const COMPANION_LAUNCHER_ID = 'nutube-companion-launcher';
-const COMPANION_STYLE_ID = 'nutube-companion-style';
-
-function injectCompanionStyles(): void {
-  if (document.getElementById(COMPANION_STYLE_ID)) return;
-  const style = document.createElement('style');
-  style.id = COMPANION_STYLE_ID;
-  style.textContent = `
-    #${COMPANION_LAUNCHER_ID} {
-      position: fixed;
-      right: 16px;
-      bottom: 16px;
-      z-index: 2147483647;
-      border: 1px solid rgba(255, 255, 255, 0.2);
-      border-radius: 999px;
-      background: rgba(18, 18, 20, 0.88);
-      color: #fff;
-      font: 600 11px/1.2 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      letter-spacing: 0.1px;
-      padding: 8px 11px;
-      cursor: pointer;
-      backdrop-filter: blur(4px);
-    }
-    #${COMPANION_LAUNCHER_ID}:hover {
-      border-color: rgba(255, 68, 68, 0.85);
-      transform: translateY(-1px);
-    }
-    @media (max-width: 780px) {
-      #${COMPANION_LAUNCHER_ID} {
-        right: 10px;
-        bottom: 10px;
-        padding: 7px 10px;
-      }
-    }
-  `;
-  document.documentElement.appendChild(style);
-}
-
-function shouldHideLauncherForPath(pathname: string): boolean {
-  return pathname.startsWith('/embed') || pathname.startsWith('/tv');
-}
-
-function ensureCompanionLauncher(): void {
-  injectCompanionStyles();
-
-  const path = window.location.pathname;
-  const existing = document.getElementById(COMPANION_LAUNCHER_ID);
-  const shouldHide = shouldHideLauncherForPath(path);
-
-  if (shouldHide) {
-    existing?.remove();
-    return;
-  }
-
-  if (existing) return;
-
-  const button = document.createElement('button');
-  button.id = COMPANION_LAUNCHER_ID;
-  button.type = 'button';
-  button.textContent = 'Open NuTube';
-  button.title = 'Open NuTube dashboard (Alt+Shift+N)';
-  button.addEventListener('click', () => {
-    chrome.runtime.sendMessage({ type: 'OPEN_DASHBOARD' }).catch(() => {
-      window.open(chrome.runtime.getURL('dashboard.html'), '_blank');
-    });
-  });
-
-  document.documentElement.appendChild(button);
-}
-
-function registerCompanionShortcuts(): void {
+function registerDashboardShortcut(): void {
   document.addEventListener('keydown', (event) => {
     const target = event.target as HTMLElement | null;
     const isEditable = !!target && (
@@ -1514,19 +1090,23 @@ function registerCompanionShortcuts(): void {
   }, { passive: false });
 }
 
-ensureCompanionLauncher();
-registerCompanionShortcuts();
-window.addEventListener('yt-navigate-finish', ensureCompanionLauncher);
-window.addEventListener('popstate', ensureCompanionLauncher);
-setInterval(ensureCompanionLauncher, 5000);
-
-// Listen for messages from background script
-chrome.runtime.onMessage.addListener((message: MessageType, _sender, sendResponse) => {
+function handleMessage(message: MessageType, _sender: chrome.runtime.MessageSender, sendResponse: (result: object) => void) {
   (async () => {
     try {
       switch (message.type) {
         case 'PING': {
           sendResponse({ success: true, data: 'pong' });
+          break;
+        }
+        case 'GET_ORDER': {
+          sendResponse({ success: true, data: await readOrder() });
+          break;
+        }
+        case 'SAVE_ORDER': {
+          const saved = await enqueuePlaylistMutation('WL', () =>
+            saveOrder(message.original, message.target, readOrder, actions =>
+              innertubeRequest('browse/edit_playlist', { playlistId: 'WL', actions }, 0)));
+          sendResponse({ success: true, data: saved });
           break;
         }
         case 'GET_WATCH_LATER': {
@@ -1624,6 +1204,10 @@ chrome.runtime.onMessage.addListener((message: MessageType, _sender, sendRespons
           sendResponse(cpResult);
           break;
         }
+        case 'REMOVE_FROM_LIBRARY': {
+          sendResponse(await removeFromLibrary(message.playlistId));
+          break;
+        }
         case 'DELETE_PLAYLIST': {
           const dpResult = await deletePlaylist(message.playlistId);
           sendResponse(dpResult);
@@ -1649,6 +1233,12 @@ chrome.runtime.onMessage.addListener((message: MessageType, _sender, sendRespons
   })();
 
   return true; // Keep the message channel open for async response
-});
+}
 
-console.log('NuTube content script loaded');
+// A relay reconnect can inject the bundle again into the same isolated world.
+const scope = globalThis as typeof globalThis & { nutubeListening?: boolean };
+if (!scope.nutubeListening) {
+  registerDashboardShortcut();
+  chrome.runtime.onMessage.addListener(handleMessage);
+  scope.nutubeListening = true;
+}

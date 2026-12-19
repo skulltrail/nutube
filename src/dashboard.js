@@ -26,10 +26,15 @@
  * See types.ts for the message protocol.
  *
  * RENDERING:
- * DOM is updated via innerHTML with template strings. The render functions
+ * DOM nodes are created with text and attribute properties. The render functions
  * (renderVideos, renderChannels, renderPlaylists) rebuild the entire list.
  * The .focused and .selected classes indicate state.
  */
+
+import { compareSubscriptionVideosByPublishTime, fuzzyScore, scoreVideo, sortPlaylists, watchedProgress } from './library';
+import { parseRelativeTime } from './parsers';
+import { openOrganizer } from './organizer';
+import { element, fixUrl, shortcutRow, thumbnail, videoRow } from './rows';
 
 // =============================================================================
 // CONSTANTS
@@ -177,6 +182,7 @@ const DEFAULT_SETTINGS = {
   operationConcurrency: 4,
   operationRetries: 2,
   fuzzyThreshold: 0.45,
+  watchedThreshold: 70,
   keymap: {
     delete: 'x',
     move: 'm',
@@ -217,6 +223,7 @@ function rebuildChannelMap() {
  */
 function rebuildPlaylistMap() {
   playlistMap = new Map(playlists.map(p => [p.id, p]));
+  playlistsCountEl.textContent = String(playlists.length);
 }
 
 /**
@@ -237,6 +244,40 @@ function getPlaylistById(playlistId) {
   return playlistMap.get(playlistId);
 }
 
+function canEditPlaylist(playlist) {
+  return playlist?.access === 'owned';
+}
+
+function readOnlyPlaylist() {
+  return currentTab === 'playlists' && playlistBrowserLevel === 'videos' &&
+    !canEditPlaylist(getPlaylistById(activePlaylistId));
+}
+
+function playlistRemoval(playlist) {
+  if (playlist?.access === 'saved') return {
+    label: 'Remove from Library',
+    type: 'REMOVE_FROM_LIBRARY',
+    message: `Remove "${playlist.title}" from your library? You can save it again later.`,
+    confirmText: 'Remove from Library',
+    pending: 'Removing from library...',
+    success: `Removed "${playlist.title}" from your library`,
+    failure: 'Failed to remove playlist from library',
+  };
+  if (canEditPlaylist(playlist)) return {
+    label: 'Delete Playlist',
+    type: 'DELETE_PLAYLIST',
+    message: `Delete "${playlist.title}"? This action cannot be undone.`,
+    confirmText: 'Delete',
+    pending: 'Deleting playlist...',
+    success: `Deleted "${playlist.title}"`,
+    failure: 'Failed to delete playlist',
+  };
+}
+
+function removalShortcut(action = undefined) {
+  const removal = playlistRemoval(filteredPlaylists[focusedIndex]);
+  return removal ? [{ keys: shortcutKeys('delete'), desc: removal.label, action }] : [];
+}
 
 // =============================================================================
 // KEYBOARD NAVIGATION MODE
@@ -275,14 +316,14 @@ const videoCountLabelEl = document.getElementById('video-count-label');
 const selectedCountEl = document.getElementById('selected-count');
 const statusMessage = document.getElementById('status-message');
 const modeIndicatorEl = document.getElementById('mode-indicator');
-const searchInput = document.getElementById('search-input');
+const searchInput = /** @type {HTMLInputElement} */ (document.getElementById('search-input'));
 const searchContainer = document.querySelector('.search-container');
 const modalOverlay = document.getElementById('modal-overlay');
 const modalPlaylists = document.getElementById('modal-playlists');
 const toastContainer = document.getElementById('toast-container');
 const contextMenuEl = document.getElementById('context-menu');
 const contextMenuItemsEl = document.getElementById('context-menu-items');
-const helpModal = document.getElementById('help-modal');
+const helpModal = /** @type {HTMLDialogElement} */ (document.getElementById('help-modal'));
 const tabStrip = document.getElementById('tab-strip');
 const tabShiftBefore = document.getElementById('tab-shift-before');
 const tabShiftAfter = document.getElementById('tab-shift-after');
@@ -305,6 +346,7 @@ const tabPlaylists = document.getElementById('tab-playlists');
 const playlistsCountEl = document.getElementById('playlists-count');
 const breadcrumbEl = document.getElementById('breadcrumb');
 const breadcrumbNameEl = document.getElementById('breadcrumb-name');
+const openSettingsButton = document.getElementById('open-settings');
 
 let contextMenuActions = [];
 
@@ -382,7 +424,7 @@ function getFocusedChannelUrl(channel) {
 }
 
 function forceDashboardFocus() {
-  if (document.activeElement === searchInput) return;
+  if (isHelpOpen || document.activeElement?.matches('input, button, select, textarea')) return;
   try {
     window.focus();
   } catch (_) {
@@ -398,6 +440,19 @@ function requestDashboardFocus() {
   setTimeout(forceDashboardFocus, 120);
 }
 
+function openSettingsPage() {
+  try {
+    if (typeof chrome.runtime.openOptionsPage === 'function') {
+      chrome.runtime.openOptionsPage();
+      return;
+    }
+  } catch (error) {
+    warnLog('Failed to open extension options page directly:', error);
+  }
+
+  window.open(chrome.runtime.getURL('options.html'), '_blank');
+}
+
 function hideContextMenu() {
   if (!contextMenuEl) return;
   contextMenuEl.classList.remove('visible');
@@ -407,11 +462,13 @@ function hideContextMenu() {
 function showContextMenu(clientX, clientY, items) {
   if (!contextMenuEl || !contextMenuItemsEl || !items || items.length === 0) return;
   contextMenuActions = items;
-  contextMenuItemsEl.innerHTML = items.map((item, index) => `
-    <button class="context-menu-item ${item.danger ? 'danger' : ''}" data-action-index="${index}" ${item.disabled ? 'disabled' : ''}>
-      ${escapeHtml(item.label)}
-    </button>
-  `).join('');
+  contextMenuItemsEl.replaceChildren(...items.map((item, index) => {
+    const button = element('button', 'context-menu-item', item.label);
+    button.classList.toggle('danger', !!item.danger);
+    button.dataset.actionIndex = String(index);
+    button.disabled = !!item.disabled;
+    return button;
+  }));
 
   contextMenuEl.classList.add('visible');
   contextMenuEl.style.left = '0px';
@@ -427,7 +484,7 @@ function showContextMenu(clientX, clientY, items) {
   contextMenuEl.style.top = `${top}px`;
 
   const firstButton = contextMenuItemsEl.querySelector('.context-menu-item:not(:disabled)');
-  if (firstButton) {
+  if (firstButton instanceof HTMLElement) {
     firstButton.focus();
   }
 }
@@ -446,8 +503,23 @@ function runContextMenuAction(actionIndex) {
   }
 }
 
+function runShortcutAction(action) {
+  try {
+    const result = executeShortcutAction(action);
+    if (result instanceof Promise) {
+      result.catch(error => errorLog('Shortcut action failed:', action, error));
+    }
+  } catch (error) {
+    errorLog('Shortcut action failed:', action, error);
+  }
+}
+
+function shortcutKeys(action) {
+  const key = mappedKey(action, DEFAULT_SETTINGS.keymap[action]);
+  return action === 'delete' && key !== 'd' ? [key, 'd'] : [key];
+}
+
 // Render keyboard shortcuts based on current tab
-// Safe: all content is hardcoded static strings, no user input
 function renderShortcuts() {
   // Define shortcut categories per tab
   const categories = {
@@ -455,23 +527,24 @@ function renderShortcuts() {
       {
         title: 'Actions',
         shortcuts: [
-          { keys: ['x', 'd'], desc: 'Delete' },
-          { keys: ['m'], desc: 'Move to playlist' },
-          { keys: ['1-9'], desc: 'Quick move' },
+          { keys: shortcutKeys('delete'), desc: 'Delete', action: 'delete' },
+          { keys: shortcutKeys('move'), desc: 'Move to playlist', action: 'move' },
+          { keys: ['1-9'], desc: 'Quick move', action: 'move' },
           { keys: ['t', 'b'], desc: 'Move top/bottom' },
-          { keys: ['w'], desc: 'Toggle watched' },
-          { keys: ['H'], desc: 'Hide watched' },
-          { keys: ['W'], desc: 'Purge watched' },
-          { keys: ['u'], desc: 'Undo' },
+          { keys: ['O'], desc: 'Organize Watch Later', action: 'organize' },
+          { keys: ['w'], desc: 'Toggle watched', action: 'toggle-watched' },
+          { keys: ['H'], desc: 'Hide watched', action: 'toggle-hide-watched' },
+          { keys: ['W'], desc: 'Purge watched', action: 'purge-watched' },
+          { keys: ['u'], desc: 'Undo', action: 'undo' },
         ]
       },
       {
         title: 'Selection',
         shortcuts: [
-          { keys: ['v'], desc: 'Visual Line (range)' },
-          { keys: ['⌃v'], desc: 'Visual Block (toggle)' },
+          { keys: ['v'], desc: 'Visual Line (range)', action: 'visual-line' },
+          { keys: ['⌃v'], desc: 'Visual Block (toggle)', action: 'visual-block' },
           { keys: ['Space'], desc: 'Open / select (⌃v)' },
-          { keys: ['⌃a'], desc: 'Select all' },
+          { keys: ['⌃a'], desc: 'Select all', action: 'select-all' },
         ]
       },
       {
@@ -480,21 +553,22 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['o', '↵'], desc: 'Open' },
-          { keys: ['y'], desc: 'Copy URL' },
-          { keys: ['e'], desc: 'Edit note/tags' },
-          { keys: ['I'], desc: 'Smart sort' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: ['o', '↵'], desc: 'Open', action: 'open' },
+          { keys: ['y'], desc: 'Copy URL', action: 'copy-url' },
+          { keys: ['e'], desc: 'Edit note/tags', action: 'edit-annotation' },
+          { keys: ['I'], desc: 'Smart sort', action: 'smart-sort' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: shortcutKeys('refresh'), desc: 'Refresh', action: 'refresh' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
@@ -502,21 +576,21 @@ function renderShortcuts() {
       {
         title: 'Actions',
         shortcuts: [
-          { keys: ['w'], desc: 'Toggle watched' },
-          { keys: ['H'], desc: 'Hide watched' },
-          { keys: ['h'], desc: 'Hide video' },
-          { keys: ['f'], desc: 'Toggle WL filter' },
-          { keys: ['m'], desc: 'Add to playlist' },
-          { keys: ['1-9'], desc: 'Quick add' },
+          { keys: ['w'], desc: 'Toggle watched', action: 'toggle-watched' },
+          { keys: ['H'], desc: 'Hide watched', action: 'toggle-hide-watched' },
+          { keys: ['h'], desc: 'Hide video', action: 'hide-video' },
+          { keys: ['f'], desc: 'Toggle WL filter', action: 'toggle-wl-filter' },
+          { keys: shortcutKeys('move'), desc: 'Add to playlist', action: 'move' },
+          { keys: ['1-9'], desc: 'Quick add', action: 'move' },
         ]
       },
       {
         title: 'Selection',
         shortcuts: [
-          { keys: ['v'], desc: 'Visual Line (range)' },
-          { keys: ['⌃v'], desc: 'Visual Block (toggle)' },
+          { keys: ['v'], desc: 'Visual Line (range)', action: 'visual-line' },
+          { keys: ['⌃v'], desc: 'Visual Block (toggle)', action: 'visual-block' },
           { keys: ['Space'], desc: 'Toggle WL / select (⌃v)' },
-          { keys: ['⌃a'], desc: 'Select all' },
+          { keys: ['⌃a'], desc: 'Select all', action: 'select-all' },
         ]
       },
       {
@@ -525,21 +599,22 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['o', '↵'], desc: 'Open' },
-          { keys: ['y'], desc: 'Copy URL' },
-          { keys: ['e'], desc: 'Edit note/tags' },
-          { keys: ['I'], desc: 'Smart sort' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: ['o', '↵'], desc: 'Open', action: 'open' },
+          { keys: ['y'], desc: 'Copy URL', action: 'copy-url' },
+          { keys: ['e'], desc: 'Edit note/tags', action: 'edit-annotation' },
+          { keys: ['I'], desc: 'Smart sort', action: 'smart-sort' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: shortcutKeys('refresh'), desc: 'Refresh', action: 'refresh' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
@@ -547,9 +622,9 @@ function renderShortcuts() {
       {
         title: 'Actions',
         shortcuts: [
-          { keys: ['Space', 'p'], desc: 'Preview' },
-          { keys: ['x', 'd'], desc: 'Unsubscribe' },
-          { keys: ['u'], desc: 'Undo' },
+          { keys: ['Space', 'p'], desc: 'Preview', action: 'preview-channel' },
+          { keys: shortcutKeys('delete'), desc: 'Unsubscribe', action: 'delete' },
+          { keys: ['u'], desc: 'Undo', action: 'undo' },
         ]
       },
       {
@@ -558,7 +633,7 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
@@ -573,32 +648,32 @@ function renderShortcuts() {
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['o', '↵'], desc: 'Open channel' },
-          { keys: ['y'], desc: 'Copy URL' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: ['o', '↵'], desc: 'Open channel', action: 'open' },
+          { keys: ['y'], desc: 'Copy URL', action: 'copy-url' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: shortcutKeys('refresh'), desc: 'Refresh', action: 'refresh' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
     playlists: [
-      {
+      playlistBrowserLevel === 'list' ? {
         title: 'Playlist List',
         shortcuts: [
-          { keys: ['↵'], desc: 'Open playlist' },
-          { keys: ['n'], desc: 'New playlist' },
-          { keys: ['x', 'd'], desc: 'Delete playlist' },
+          { keys: ['↵'], desc: 'Open playlist', action: 'open' },
+          { keys: ['n'], desc: 'New playlist', action: 'new-playlist' },
+          ...removalShortcut('delete'),
         ]
-      },
-      {
+      } : {
         title: 'Inside Playlist',
         shortcuts: [
-          { keys: ['x', 'd'], desc: 'Remove from playlist' },
-          { keys: ['w'], desc: 'Toggle watched' },
-          { keys: ['H'], desc: 'Hide watched' },
-          { keys: ['Esc'], desc: 'Back to list' },
+          ...(readOnlyPlaylist() ? [] : [{ keys: shortcutKeys('delete'), desc: 'Remove from playlist', action: 'delete' }]),
+          { keys: ['w'], desc: 'Toggle watched', action: 'toggle-watched' },
+          { keys: ['H'], desc: 'Hide watched', action: 'toggle-hide-watched' },
+          { keys: ['Esc'], desc: 'Back to list', action: 'back-playlist-list' },
         ]
       },
       {
@@ -607,19 +682,20 @@ function renderShortcuts() {
           { keys: ['j', 'k'], desc: 'Up/down' },
           { keys: ['gg', 'G'], desc: 'Top/bottom' },
           { keys: ['⌃d', '⌃u'], desc: 'Page down/up' },
-          { keys: ['/'], desc: 'Search' },
+          { keys: ['/'], desc: 'Search', action: 'search' },
         ]
       },
       {
         title: 'Other',
         shortcuts: [
-          { keys: ['r'], desc: 'Refresh' },
-          { keys: ['e'], desc: 'Edit note/tags' },
-          { keys: ['I'], desc: 'Smart sort' },
-          { keys: ['B', 'L'], desc: 'Backup exp/import' },
-          { keys: ['Tab'], desc: 'Switch tab' },
-          { keys: ['T'], desc: 'Cycle theme' },
-          { keys: ['?'], desc: 'Help' },
+          { keys: shortcutKeys('refresh'), desc: 'Refresh', action: 'refresh' },
+          { keys: ['e'], desc: 'Edit note/tags', action: 'edit-annotation' },
+          { keys: ['I'], desc: 'Smart sort', action: 'smart-sort' },
+          { keys: ['B'], desc: 'Export backup', action: 'export-backup' },
+          { keys: ['L'], desc: 'Import backup', action: 'import-backup' },
+          { keys: ['Tab'], desc: 'Switch tab', action: 'switch-tab' },
+          { keys: ['T'], desc: 'Cycle theme', action: 'cycle-theme' },
+          { keys: ['?'], desc: 'Help', action: 'help' },
         ]
       },
     ],
@@ -627,18 +703,8 @@ function renderShortcuts() {
 
   const tabCategories = categories[currentTab] || categories.watchlater;
 
-  // Render categorized shortcuts (safe: all content is static)
-  shortcutsList.innerHTML = tabCategories.map(cat => `
-    <div class="shortcut-category">
-      <div class="shortcut-category-title">${cat.title}</div>
-      ${cat.shortcuts.map(s => `
-        <div class="shortcut">
-          ${s.keys.map(k => `<span class="key">${k}</span>`).join('')}
-          <span class="shortcut-desc">${s.desc}</span>
-        </div>
-      `).join('')}
-    </div>
-  `).join('');
+  shortcutsList.replaceChildren(...tabCategories.map(cat => element('div', 'shortcut-category',
+    element('div', 'shortcut-category-title', cat.title), ...cat.shortcuts.map(shortcutRow))));
 }
 
 // Message passing to background
@@ -687,9 +753,7 @@ async function loadQuickMoveAssignments() {
 }
 
 async function saveQuickMoveAssignments() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ quickMoveAssignments }, resolve);
-  });
+  return chrome.storage.local.set({ quickMoveAssignments });
 }
 
 async function loadHiddenVideos() {
@@ -704,9 +768,7 @@ async function loadHiddenVideos() {
 }
 
 async function saveHiddenVideos() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ hiddenVideoIds: Array.from(hiddenVideoIds) }, resolve);
-  });
+  return chrome.storage.local.set({ hiddenVideoIds: Array.from(hiddenVideoIds) });
 }
 
 // Hide Watch Later filter storage
@@ -721,9 +783,7 @@ async function loadHideWatchLaterPref() {
 }
 
 async function saveHideWatchLaterPref() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ hideWatchLaterInSubs }, resolve);
-  });
+  return chrome.storage.local.set({ hideWatchLaterInSubs });
 }
 
 // Watched overrides storage
@@ -737,9 +797,7 @@ async function loadWatchedOverrides() {
 }
 
 async function saveWatchedOverrides() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ watchedOverrides }, resolve);
-  });
+  return chrome.storage.local.set({ watchedOverrides });
 }
 
 // Hide watched toggle storage
@@ -753,9 +811,7 @@ async function loadHideWatchedPref() {
 }
 
 async function saveHideWatchedPref() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ hideWatched }, resolve);
-  });
+  return chrome.storage.local.set({ hideWatched });
 }
 
 // Playlist sort mode storage
@@ -769,9 +825,7 @@ async function loadPlaylistSortPref() {
 }
 
 async function savePlaylistSortPref() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ playlistSortMode }, resolve);
-  });
+  return chrome.storage.local.set({ playlistSortMode });
 }
 
 // Theme preference storage
@@ -785,9 +839,7 @@ async function loadThemePref() {
 }
 
 async function saveThemePref() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ themePref }, resolve);
-  });
+  return chrome.storage.local.set({ themePref });
 }
 
 async function loadSmartSortPref() {
@@ -800,9 +852,7 @@ async function loadSmartSortPref() {
 }
 
 async function saveSmartSortPref() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ smartSortEnabled }, resolve);
-  });
+  return chrome.storage.local.set({ smartSortEnabled });
 }
 
 async function loadNuTubeSettings() {
@@ -836,9 +886,7 @@ async function loadLastTabPref() {
 }
 
 async function saveLastTabPref() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ lastActiveTab: currentTab }, resolve);
-  });
+  return chrome.storage.local.set({ lastActiveTab: currentTab });
 }
 
 async function loadVideoAnnotations() {
@@ -851,9 +899,7 @@ async function loadVideoAnnotations() {
 }
 
 async function saveVideoAnnotations() {
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ videoAnnotations }, resolve);
-  });
+  return chrome.storage.local.set({ videoAnnotations });
 }
 
 function applyTheme() {
@@ -875,7 +921,10 @@ function cycleTheme() {
 
 function updateThemeIndicator() {
   const el = document.getElementById('theme-indicator');
-  if (el) el.textContent = themePref;
+  if (el) {
+    el.textContent = themePref;
+    el.setAttribute('aria-label', `Theme: ${themePref}. Cycle theme`);
+  }
 }
 
 function updateHideWatchedIndicator() {
@@ -888,17 +937,20 @@ function isUnavailableVideo(video) {
   return !!video && (video.unavailable === true || String(video.id || '').startsWith('unavailable:'));
 }
 
-function getUnavailableWatchLaterVideos() {
-  return watchLaterVideos.filter(video => !isWatchLaterDeletePending(video) && isUnavailableVideo(video));
-}
-
-function autoCleanUnavailableWatchLaterVideos() {
-  if (currentTab !== 'watchlater') return;
-
-  const unavailableVideos = getUnavailableWatchLaterVideos();
-  if (unavailableVideos.length === 0) return;
-
-  void enqueueWatchLaterDeleteRequest(unavailableVideos);
+function organizeWatchLater() {
+  if (isProcessingWatchLaterDeleteQueue) return showToast('Wait for pending deletions to finish.', 'info');
+  return openOrganizer(sendMessage, saved => {
+    watchLaterVideos = saved;
+    syncWatchLaterCountDisplay();
+    if (currentTab === 'watchlater') {
+      videos = saved;
+      selectedIndices.clear();
+      visualModeStart = null;
+      visualBlockMode = false;
+      updateMode();
+      renderWatchLaterViewPreservingCurrentFocus();
+    }
+  });
 }
 
 function getRemovableVideoId(video) {
@@ -909,46 +961,8 @@ function canRestoreDeletedVideo(video) {
   return !!video && !isUnavailableVideo(video) && !!video.id;
 }
 
-function normalizeText(text) {
-  return String(text || '')
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
 function getVideoAnnotation(videoId) {
   return videoAnnotations[videoId] || { note: '', tags: [] };
-}
-
-function fuzzyScore(query, text) {
-  const q = normalizeText(query);
-  const t = normalizeText(text);
-  if (!q || !t) return 0;
-  if (t.includes(q)) {
-    return 0.85 + Math.min(0.14, q.length / Math.max(20, t.length));
-  }
-
-  let qi = 0;
-  let contiguous = 0;
-  let maxContiguous = 0;
-  let firstMatch = -1;
-  for (let i = 0; i < t.length && qi < q.length; i++) {
-    if (t[i] === q[qi]) {
-      if (firstMatch === -1) firstMatch = i;
-      contiguous += 1;
-      maxContiguous = Math.max(maxContiguous, contiguous);
-      qi += 1;
-    } else {
-      contiguous = 0;
-    }
-  }
-
-  if (qi < q.length) return 0;
-
-  const coverage = q.length / t.length;
-  const contiguity = maxContiguous / q.length;
-  const positionBoost = firstMatch === -1 ? 0 : 1 - (firstMatch / Math.max(1, t.length));
-  return (coverage * 0.35) + (contiguity * 0.35) + (positionBoost * 0.3);
 }
 
 function buildSearchableText(video) {
@@ -965,43 +979,6 @@ function fuzzyMatchVideo(query, video) {
   const searchable = buildSearchableText(video);
   const score = fuzzyScore(query, searchable);
   return score >= (nutubeSettings.fuzzyThreshold || DEFAULT_SETTINGS.fuzzyThreshold) ? score : 0;
-}
-
-function parseDurationSeconds(duration) {
-  if (!duration || typeof duration !== 'string' || !duration.includes(':')) return null;
-  const parts = duration.split(':').map(Number);
-  if (parts.some(Number.isNaN)) return null;
-  if (parts.length === 2) {
-    return parts[0] * 60 + parts[1];
-  }
-  if (parts.length === 3) {
-    return parts[0] * 3600 + parts[1] * 60 + parts[2];
-  }
-  return null;
-}
-
-function scoreVideo(video) {
-  // Higher score means "watch now". Bias toward unwatched, recent, and medium-length videos.
-  const progress = getWatchedProgress(video);
-  const watchedPenalty = progress >= 100 ? -1.8 : 0;
-  const halfWatchedBoost = progress > 0 && progress < 100 ? 0.7 : 0;
-
-  const durationSeconds = parseDurationSeconds(video.duration);
-  let durationScore = 0;
-  if (durationSeconds !== null) {
-    // Best around ~12 minutes, taper as videos get much shorter/longer.
-    const preferred = 12 * 60;
-    durationScore = 1 - Math.min(1, Math.abs(durationSeconds - preferred) / preferred);
-  }
-
-  const ts = parseRelativeTime(video.publishedAt);
-  let recencyScore = 0;
-  if (ts) {
-    const ageDays = Math.max(0, (Date.now() - ts) / (24 * 60 * 60 * 1000));
-    recencyScore = 1 / (1 + ageDays / 5);
-  }
-
-  return (durationScore * 0.35) + (recencyScore * 0.55) + halfWatchedBoost + watchedPenalty;
 }
 
 async function runWithConcurrency(items, worker, options = {}) {
@@ -1047,29 +1024,38 @@ function mappedKey(action, fallback) {
   return value;
 }
 
+function isPlainShortcut(event, key) {
+  return event.key.toLowerCase() === key && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
+function isConfiguredPlainShortcut(event, key) {
+  if (!key || typeof key !== 'string' || key.length !== 1) return false;
+  return isPlainShortcut(event, key.toLowerCase());
+}
+
+function isShiftShortcut(event, key) {
+  return event.key.toLowerCase() === key && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
+function getWatchedThreshold() {
+  const threshold = Number(nutubeSettings?.watchedThreshold ?? DEFAULT_SETTINGS.watchedThreshold);
+  if (!Number.isFinite(threshold)) return DEFAULT_SETTINGS.watchedThreshold;
+  return Math.max(1, Math.min(100, Math.round(threshold)));
+}
+
 /**
  * Get the effective watched progress for a video (0-100).
  * Local overrides take precedence over YouTube's data.
  */
 function getWatchedProgress(video) {
-  const override = watchedOverrides[video.id];
-  if (override) {
-    return override.watched ? 100 : 0;
-  }
-
-  const progress = Number(video.progressPercent);
-  if (Number.isFinite(progress) && progress > 0) {
-    return Math.max(0, Math.min(100, progress));
-  }
-
-  return video.watched ? 100 : 0;
+  return watchedProgress(video, watchedOverrides[video.id]);
 }
 
 /**
- * Check if a video is fully watched (100% or override).
+ * Check if a video is watched according to the configured threshold.
  */
 function isFullyWatched(video) {
-  return getWatchedProgress(video) >= 100;
+  return getWatchedProgress(video) >= getWatchedThreshold();
 }
 
 async function pruneStaleOverrides(loadedVideoIds) {
@@ -1160,7 +1146,8 @@ function getQuickMoveNumber(playlistId) {
 function getPlaylistByQuickMove(number) {
   const playlistId = quickMoveAssignments[number];
   if (playlistId) {
-    return getPlaylistById(playlistId);
+    const playlist = getPlaylistById(playlistId);
+    if (canEditPlaylist(playlist)) return playlist;
   }
   return null;
 }
@@ -1217,45 +1204,19 @@ function resolveLoadingToast(toast, message, type = 'success', options = {}) {
 }
 
 // Tab switching
+/** @param {string} tab @param {ScrollBehavior} [behavior] */
 function updateTabStateUI(tab, behavior = 'smooth') {
-  tabWatchLater.classList.toggle('active', tab === 'watchlater');
-  tabSubscriptions.classList.toggle('active', tab === 'subscriptions');
-  tabChannels.classList.toggle('active', tab === 'channels');
-  tabPlaylists.classList.toggle('active', tab === 'playlists');
+  for (const button of getTabButtons()) {
+    const active = button.dataset.tab === tab;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  }
 
-  updateTabRolodexClasses();
   centerActiveTab(behavior);
 }
 
 function getTabButtons() {
   return [tabPlaylists, tabWatchLater, tabSubscriptions, tabChannels].filter(Boolean);
-}
-
-function updateTabRolodexClasses() {
-  const tabs = getTabButtons();
-  if (tabs.length === 0) return;
-
-  const activeIndex = tabs.findIndex(tab => tab.classList.contains('active'));
-  tabs.forEach((tab, index) => {
-    tab.classList.remove('rolodex-active', 'rolodex-before', 'rolodex-after', 'rolodex-far');
-    if (index === activeIndex) {
-      tab.classList.add('rolodex-active');
-      return;
-    }
-
-    if (index < activeIndex) {
-      tab.classList.add('rolodex-before');
-      if (activeIndex - index > 1) {
-        tab.classList.add('rolodex-far');
-      }
-      return;
-    }
-
-    tab.classList.add('rolodex-after');
-    if (index - activeIndex > 1) {
-      tab.classList.add('rolodex-far');
-    }
-  });
 }
 
 function updateTabOverflowIndicators() {
@@ -1267,12 +1228,18 @@ function updateTabOverflowIndicators() {
   tabShiftAfter?.classList.toggle('visible', hasAfter);
 }
 
+/** @param {ScrollBehavior} [behavior] */
 function centerActiveTab(behavior = 'auto') {
   if (!tabStrip) return;
   const activeTab = tabStrip.querySelector('.nav-tab.active');
   if (!activeTab) return;
-  activeTab.scrollIntoView({ block: 'nearest', inline: 'center', behavior });
+  activeTab.scrollIntoView({ block: 'nearest', inline: 'center', behavior: scrollBehavior(behavior) });
   updateTabOverflowIndicators();
+}
+
+/** @param {ScrollBehavior} behavior */
+function scrollBehavior(behavior) {
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : behavior;
 }
 
 function switchTab(tab) {
@@ -1322,9 +1289,6 @@ function switchTab(tab) {
   if (needsLoad) {
     loadData();
   }
-  if (tab === 'watchlater') {
-    autoCleanUnavailableWatchLaterVideos();
-  }
   setStatus('Ready');
 }
 
@@ -1343,7 +1307,7 @@ function renderPlaylistBrowser() {
   }
 
   // Apply sorting
-  filteredPlaylists = applySortToPlaylists(filteredPlaylists);
+  filteredPlaylists = sortPlaylists(filteredPlaylists, playlistSortMode);
 
   // Clamp focusedIndex
   if (filteredPlaylists.length === 0) {
@@ -1352,27 +1316,32 @@ function renderPlaylistBrowser() {
     focusedIndex = Math.min(focusedIndex, filteredPlaylists.length - 1);
   }
 
-  videoList.innerHTML = filteredPlaylists.map((playlist, index) => {
-  const focused = index === focusedIndex ? 'focused' : '';
-  const thumbnailHtml = playlist.thumbnail
-      ? `<img src="${escapeHtml(fixUrl(playlist.thumbnail))}" alt="">`
-      : `<span class="playlist-thumbnail-placeholder">&#9654;</span>`;
-    return `<div class="playlist-browser-item ${focused}" data-index="${index}">
-      <div class="playlist-thumbnail">${thumbnailHtml}</div>
-      <div class="playlist-info">
-        <div class="playlist-title">${escapeHtml(playlist.title)}</div>
-        <div class="playlist-count">${Number(playlist.videoCount) || 0} videos</div>
-      </div>
-    </div>`;
-  }).join('');
+  renderShortcuts();
+  videoList.replaceChildren(...filteredPlaylists.map((playlist, index) => {
+    const preview = playlist.thumbnail ? thumbnail('', playlist.thumbnail)
+      : element('span', 'playlist-thumbnail-placeholder', '▶');
+    const row = element('div', 'playlist-browser-item',
+      element('div', 'playlist-thumbnail', preview),
+      element('div', 'playlist-info', element('div', 'playlist-title', playlist.title),
+        element('div', 'playlist-count', `${Number(playlist.videoCount) || 0} videos`)));
+    row.classList.toggle('focused', index === focusedIndex);
+    row.dataset.index = String(index);
+    return row;
+  }));
 
-  videoCountEl.textContent = filteredPlaylists.length;
+  if (!filteredPlaylists.length) showEmptyList('No playlists yet.');
+  videoCountEl.textContent = String(filteredPlaylists.length);
   videoCountLabelEl.textContent = 'Playlists:';
   selectedCountEl.textContent = '0';
 
   // Scroll focused into view
   const focusedEl = videoList.querySelector('.playlist-browser-item.focused');
-  if (focusedEl) {
+  if (focusedEl instanceof HTMLElement) {
+    // After clicking the tab, list navigation should send Enter to the row.
+    if (isKeyboardNavActive && document.activeElement === tabPlaylists) {
+      focusedEl.tabIndex = -1;
+      focusedEl.focus({ preventScroll: true });
+    }
     focusedEl.scrollIntoView({ block: 'nearest' });
   }
 }
@@ -1382,6 +1351,7 @@ async function drillIntoPlaylist(playlist) {
 
   activePlaylistId = playlist.id;
   playlistBrowserLevel = 'videos';
+  renderShortcuts();
 
   // Show breadcrumb
   breadcrumbEl.style.display = 'flex';
@@ -1389,7 +1359,7 @@ async function drillIntoPlaylist(playlist) {
 
   // Show loading state
   const toast = showLoadingToast(`Loading ${playlist.title}...`);
-  videoList.innerHTML = '<div class="loading"><div class="spinner"></div><span>Loading playlist...</span></div>';
+  videoList.replaceChildren(element('div', 'loading', element('div', 'spinner'), 'Loading playlist...'));
 
   try {
     const result = await sendMessage({
@@ -1397,6 +1367,7 @@ async function drillIntoPlaylist(playlist) {
       playlistId: playlist.id,
     });
 
+    if (activePlaylistId !== playlist.id) return dismissToast(toast);
     if (result.success) {
       playlistVideos = result.data || [];
       videos = playlistVideos;
@@ -1408,11 +1379,12 @@ async function drillIntoPlaylist(playlist) {
       videoCountLabelEl.textContent = 'Videos:';
       dismissToast(toast);
     } else {
-      resolveLoadingToast(toast, 'Failed to load playlist', 'error');
+      resolveLoadingToast(toast, result.error || 'Failed to load playlist', 'error');
       drillOutOfPlaylist();
     }
   } catch (error) {
     errorLog('Failed to load playlist:', error);
+    if (activePlaylistId !== playlist.id) return dismissToast(toast);
     resolveLoadingToast(toast, 'Failed to load playlist', 'error');
     drillOutOfPlaylist();
   }
@@ -1492,7 +1464,7 @@ function buildVideoContextMenuItems(video) {
       { label: 'Add to Playlist...', action: () => openModal() },
       { label: 'Hide Video', action: () => toggleHideVideo(), danger: true },
     );
-  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
+  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos' && !readOnlyPlaylist()) {
     items.push(
       { label: 'Move to Another Playlist...', action: () => openModal() },
       { label: 'Remove from Playlist', action: () => deleteFromPlaylist(), danger: true },
@@ -1537,21 +1509,14 @@ function buildChannelContextMenuItems(channel) {
 }
 
 function buildPlaylistContextMenuItems(playlist) {
-  return [
-    {
-      label: 'Open Playlist',
-      action: () => drillIntoPlaylist(playlist),
-    },
-    {
-      label: 'Rename Playlist',
-      action: () => renameSelectedPlaylist(),
-    },
-    {
-      label: 'Delete Playlist',
-      action: () => deleteSelectedPlaylist(),
-      danger: true,
-    },
-  ];
+  const removal = playlistRemoval(playlist);
+  const items = [];
+  items.push({ label: 'Open Playlist', action: () => drillIntoPlaylist(playlist) });
+  if (canEditPlaylist(playlist)) items.push({ label: 'Rename Playlist', action: () => renameSelectedPlaylist() });
+  if (removal) items.push({
+    label: removal.label, action: () => removePlaylist(playlist), danger: canEditPlaylist(playlist),
+  });
+  return items;
 }
 
 /**
@@ -1579,6 +1544,209 @@ function getPrevTab() {
   return 'subscriptions';
 }
 
+function toggleVisualLineMode() {
+  if (currentTab === 'channels' || (currentTab === 'playlists' && playlistBrowserLevel === 'list')) return;
+  if (visualModeStart === null) {
+    visualModeStart = focusedIndex;
+    visualBlockMode = false;
+    selectedIndices.clear();
+    selectedIndices.add(focusedIndex);
+  } else {
+    visualModeStart = null;
+    visualBlockMode = false;
+  }
+  updateMode();
+  renderVideos();
+  setStatus(visualModeStart !== null ? 'Visual Line: j/k extend range, Esc exit' : 'Ready');
+}
+
+function toggleVisualBlockMode() {
+  if (currentTab === 'channels' || (currentTab === 'playlists' && playlistBrowserLevel === 'list')) return;
+  if (visualModeStart === null) {
+    visualModeStart = focusedIndex;
+    visualBlockMode = true;
+    selectedIndices.clear();
+    selectedIndices.add(focusedIndex);
+  } else {
+    visualModeStart = null;
+    visualBlockMode = false;
+  }
+  updateMode();
+  renderVideos();
+  setStatus(visualModeStart !== null ? 'Visual Block: Space toggle, j/k move, Esc exit' : 'Ready');
+}
+
+function selectAllVisibleVideos() {
+  if (currentTab === 'channels' || (currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
+    showToast('Select all is available in video lists', 'info');
+    return;
+  }
+  for (let i = 0; i < filteredVideos.length; i++) {
+    selectedIndices.add(i);
+  }
+  updateMode();
+  renderVideos();
+}
+
+function openFocusedItem() {
+  if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+    const playlist = filteredPlaylists[focusedIndex];
+    if (playlist) drillIntoPlaylist(playlist);
+    return;
+  }
+
+  if (currentTab === 'channels') {
+    const channel = filteredChannels[focusedIndex];
+    if (channel) {
+      window.open(`https://www.youtube.com/channel/${channel.id}`, '_blank');
+    }
+    return;
+  }
+
+  const video = filteredVideos[focusedIndex];
+  if (video) {
+    openVideoInYouTube(video);
+  }
+}
+
+function copyFocusedUrlToClipboard() {
+  let url = '';
+  if (currentTab === 'channels') {
+    const channel = filteredChannels[focusedIndex];
+    if (channel) {
+      url = `https://www.youtube.com/channel/${channel.id}`;
+    }
+  } else {
+    const video = filteredVideos[focusedIndex];
+    if (video) {
+      url = getVideoUrlForTab(video);
+      if (!url && isUnavailableVideo(video)) {
+        showToast('Unavailable videos do not have a YouTube URL.', 'info');
+      }
+    }
+  }
+
+  if (url) {
+    navigator.clipboard.writeText(url).then(() => {
+      showToast('URL copied to clipboard', 'success');
+    }).catch(() => {
+      showToast('Failed to copy URL', 'error');
+    });
+  }
+}
+
+function runDeleteActionForCurrentView() {
+  if (currentTab === 'watchlater') {
+    deleteVideos();
+  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+    removePlaylist(filteredPlaylists[focusedIndex]);
+  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
+    deleteFromPlaylist();
+  } else if (currentTab === 'channels') {
+    const channel = filteredChannels[focusedIndex];
+    if (channel) confirmUnsubscribe(channel);
+  } else {
+    showToast('Cannot delete from subscriptions feed', 'info');
+  }
+}
+
+function runMoveActionForCurrentView() {
+  if (currentTab === 'watchlater' || currentTab === 'subscriptions') {
+    openModal();
+  } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
+    openModal();
+  } else {
+    showToast('Press w to add to Watch Later', 'info');
+  }
+}
+
+function runUndoActionForCurrentView() {
+  if (currentTab === 'watchlater' || (currentTab === 'playlists' && playlistBrowserLevel === 'videos' && !readOnlyPlaylist())) {
+    undo();
+  } else if (currentTab === 'channels') {
+    undoChannelUnsubscribe();
+  } else {
+    showToast('Nothing to undo', 'info');
+  }
+}
+
+function executeShortcutAction(action) {
+  switch (action) {
+    case 'delete':
+      return runDeleteActionForCurrentView();
+    case 'move':
+      return runMoveActionForCurrentView();
+    case 'toggle-watched':
+      if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
+        return toggleWatched();
+      }
+      return showToast('Watched status is available in video lists', 'info');
+    case 'toggle-hide-watched':
+      return toggleHideWatched();
+    case 'purge-watched':
+      if (currentTab === 'watchlater') {
+        return openPurgeDialog();
+      }
+      return showToast('Bulk purge only available in Watch Later', 'info');
+    case 'undo':
+      return runUndoActionForCurrentView();
+    case 'visual-line':
+      return toggleVisualLineMode();
+    case 'visual-block':
+      return toggleVisualBlockMode();
+    case 'select-all':
+      return selectAllVisibleVideos();
+    case 'search':
+      return searchInput.focus();
+    case 'open':
+      return openFocusedItem();
+    case 'copy-url':
+      return copyFocusedUrlToClipboard();
+    case 'edit-annotation':
+      if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
+        return editFocusedVideoAnnotation();
+      }
+      return showToast('Notes are available on videos', 'info');
+    case 'organize':
+      return organizeWatchLater();
+    case 'smart-sort':
+      return toggleSmartSort();
+    case 'export-backup':
+      return exportBackup();
+    case 'import-backup':
+      return importBackup();
+    case 'refresh':
+      return loadData();
+    case 'switch-tab':
+      return switchTab(getNextTab());
+    case 'cycle-theme':
+      return cycleTheme();
+    case 'help':
+      return toggleHelp();
+    case 'preview-channel': {
+      const channel = filteredChannels[focusedIndex];
+      if (channel) return openChannelPreview(channel);
+      return showToast('No channel selected', 'info');
+    }
+    case 'hide-video':
+      return toggleHideVideo();
+    case 'toggle-wl-filter':
+      return toggleHideWatchLater();
+    case 'new-playlist':
+      if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+        return createNewPlaylist();
+      }
+      return showToast('New playlist is available from the playlist list', 'info');
+    case 'back-playlist-list':
+      if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
+        return drillOutOfPlaylist();
+      }
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
 // Add to Watch Later (for subscriptions tab)
 async function addToWatchLater() {
   const targets = getTargetVideos();
@@ -1596,7 +1764,7 @@ async function addToWatchLater() {
     }
     return result;
   });
-  watchLaterCountEl.textContent = watchLaterVideos.length;
+  watchLaterCountEl.textContent = String(watchLaterVideos.length);
 
   const added = results.filter(r => r?.success).length;
   const failed = results.filter(r => !r?.success).length;
@@ -1831,7 +1999,7 @@ async function loadMoreSubscriptions() {
       debugLog('Added', newCount, 'new videos, total:', subscriptionVideos.length);
 
       videos = subscriptionVideos;
-      subscriptionsCountEl.textContent = subscriptionVideos.length;
+      subscriptionsCountEl.textContent = String(subscriptionVideos.length);
       renderVideos();
 
       // Recalculate channel activity with new videos
@@ -1911,7 +2079,7 @@ function getOptimisticWatchLaterCount() {
 }
 
 function syncWatchLaterCountDisplay() {
-  watchLaterCountEl.textContent = getOptimisticWatchLaterCount();
+  watchLaterCountEl.textContent = String(getOptimisticWatchLaterCount());
 }
 
 function renderWatchLaterViewWithPreferredFocus(videoId = null, fallbackIndex = focusedIndex) {
@@ -1937,7 +2105,6 @@ async function refreshWatchLaterVideos() {
     syncWatchLaterCountDisplay();
     if (currentTab === 'watchlater') {
       videos = watchLaterVideos;
-      autoCleanUnavailableWatchLaterVideos();
     }
     return true;
   } catch (error) {
@@ -2147,7 +2314,18 @@ async function processWatchLaterDeleteQueue() {
     while (watchLaterDeleteQueue.length > 0) {
       const request = watchLaterDeleteQueue.shift();
       const result = await processWatchLaterDeleteRequest(request);
-      if (result.failedVideos.length > 0) {
+      const summary = typeof request.options.summary === 'function'
+        ? request.options.summary(result, request)
+        : null;
+
+      if (summary) {
+        updateToast(
+          request.toast,
+          summary.message,
+          summary.type,
+          summary.options || {}
+        );
+      } else if (result.failedVideos.length > 0) {
         updateToast(
           request.toast,
           `Deleted ${result.removedVideos.length}/${request.targets.length}. Restored ${result.failedVideos.length}.`,
@@ -2234,6 +2412,14 @@ function enqueueWatchLaterDeleteRequest(targets, options = {}) {
   });
 }
 
+function showEmptyList(message) {
+  const empty = document.createElement('div');
+  empty.className = 'empty-state';
+  empty.setAttribute('role', 'status');
+  empty.textContent = searchQuery.trim() ? 'No matches. Press Esc to clear the search.' : message;
+  videoList.replaceChildren(empty);
+}
+
 // Render video list
 function renderVideos() {
   const query = searchQuery.trim();
@@ -2269,64 +2455,38 @@ function renderVideos() {
     filteredVideos = [...baseVideos];
   }
 
-  if (smartSortEnabled) {
-    filteredVideos.sort((a, b) => scoreVideo(b) - scoreVideo(a));
+  // The subscriptions feed should always read as a timeline. YouTube's nested
+  // response is not guaranteed to arrive in publish order, so normalize it
+  // here and keep undated items after videos with a known relative date.
+  if (currentTab === 'subscriptions' && !query) {
+    filteredVideos.sort(compareSubscriptionVideosByPublishTime);
+  } else if (smartSortEnabled) {
+    const threshold = getWatchedThreshold();
+    filteredVideos = filteredVideos
+      .map(video => ({ video, score: scoreVideo(video, getWatchedProgress(video), threshold) }))
+      .sort((a, b) => b.score - a.score)
+      .map(item => item.video);
   }
 
-  videoList.innerHTML = filteredVideos.map((video, index) => {
-    const inWL = currentTab === 'subscriptions' && isInWatchLater(video.id);
+  videoList.replaceChildren(...filteredVideos.map((video, index) => {
     const progress = getWatchedProgress(video);
-    const fullyWatched = progress >= 100;
-    const unavailable = isUnavailableVideo(video);
     const annotation = getVideoAnnotation(video.id);
-    const hasAnnotation = annotation.note || (annotation.tags && annotation.tags.length > 0);
-    const thumbnailMarkup = video.thumbnail
-      ? `<img class="video-thumbnail" src="${fixUrl(video.thumbnail)}" alt="" loading="lazy">`
-      : `<div class="video-thumbnail video-thumbnail-fallback">Unavailable</div>`;
-    return `
-    <div class="video-item ${selectedIndices.has(index) ? 'selected' : ''} ${focusedIndex === index ? 'focused' : ''} ${fullyWatched ? 'fully-watched' : ''} ${unavailable ? 'unavailable' : ''}"
-         data-index="${index}"
-         data-video-id="${video.id}">
-      <span class="video-index">${index + 1}</span>
-      <div class="thumbnail-wrapper">
-        ${thumbnailMarkup}
-        ${progress > 0 ? `<div class="video-progress" style="width: ${progress}%"></div>` : ''}
-      </div>
-      <div class="video-info">
-        <div class="video-title" title="${escapeHtml(video.title)}">${escapeHtml(video.title)}</div>
-        <div class="video-channel">${escapeHtml(video.channel)}</div>
-      </div>
-      <div class="video-meta">
-        ${unavailable ? '<span class="unavailable-indicator" title="Unavailable video">Unavailable</span>' : ''}
-        ${inWL ? '<span class="wl-check" title="In Watch Later">&#10003;</span>' : ''}
-        ${hasAnnotation ? '<span class="wl-check" title="Annotated">&#128221;</span>' : ''}
-        <span class="video-duration">${video.duration || '--:--'}</span>
-      </div>
-    </div>
-  `;
-  }).join('');
+    return videoRow(video, index, {
+      progress, selected: selectedIndices.has(index), focused: focusedIndex === index,
+      watched: progress >= getWatchedThreshold(), unavailable: isUnavailableVideo(video),
+      inWatchLater: currentTab === 'subscriptions' && isInWatchLater(video.id),
+      annotated: Boolean(annotation.note || annotation.tags?.length),
+      publishedAt: currentTab === 'subscriptions' ? video.publishedAt || 'Publish time unavailable' : '',
+    });
+  }));
 
-  videoCountLabelEl.textContent = 'Videos:';
-  videoCountEl.textContent = currentTab === 'watchlater' ? getOptimisticWatchLaterCount() : videos.length;
-  selectedCountEl.textContent = selectedIndices.size;
+  if (!filteredVideos.length) showEmptyList(videos.length ? 'No videos match your filters.' : 'No videos here yet.');
+  videoCountLabelEl.textContent = query ? 'Matches:' : 'Videos:';
+  videoCountEl.textContent = String(query ? filteredVideos.length : currentTab === 'watchlater' ? getOptimisticWatchLaterCount() : videos.length);
+  selectedCountEl.textContent = String(selectedIndices.size);
   syncWatchLaterCountDisplay();
 
   scrollFocusedIntoView();
-}
-
-// Escape HTML to prevent XSS
-function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
-}
-
-// Fix protocol-relative URLs (//domain.com) for extension context
-function fixUrl(url) {
-  if (url && url.startsWith('//')) {
-    return 'https:' + url;
-  }
-  return url;
 }
 
 // Render playlists (sidebar - only shows assigned quick moves)
@@ -2341,34 +2501,28 @@ function renderPlaylists() {
   }
 
   if (assignedPlaylists.length === 0) {
-    playlistList.innerHTML = `
-      <div class="playlist-item" style="color: var(--text-muted); cursor: default; font-size: 11px;">
-        Press m to assign quick moves
-      </div>
-    `;
+    playlistList.replaceChildren(element('div', 'playlist-hint', 'Press m to assign quick moves'));
     return;
   }
 
-  playlistList.innerHTML = assignedPlaylists.map(({ num, playlist }) => `
-    <div class="playlist-item" data-playlist-id="${playlist.id}">
-      <span class="playlist-key">${num}</span>
-      <span class="playlist-name" title="${escapeHtml(playlist.title)}">${escapeHtml(playlist.title)}</span>
-    </div>
-  `).join('');
+  playlistList.replaceChildren(...assignedPlaylists.map(({ num, playlist }) => {
+    const name = element('span', 'playlist-name', playlist.title);
+    name.title = playlist.title;
+    const row = element('div', 'playlist-item', element('span', 'playlist-key', String(num)), name);
+    row.dataset.playlistId = playlist.id;
+    return row;
+  }));
 
-  if (playlists.length > assignedPlaylists.length) {
-    playlistList.innerHTML += `
-      <div class="playlist-item" style="color: var(--text-muted); cursor: default; font-size: 11px;">
-        +${playlists.length - assignedPlaylists.length} more (press m)
-      </div>
-    `;
+  const remaining = playlists.filter(canEditPlaylist).length - assignedPlaylists.length;
+  if (remaining > 0) {
+    playlistList.append(element('div', 'playlist-hint', `+${remaining} more (press m)`));
   }
 
 }
 
 // Get sorted playlists for modal display
 function getSortedPlaylists() {
-  return [...playlists].sort((a, b) => {
+  return playlists.filter(canEditPlaylist).sort((a, b) => {
     const aNum = getQuickMoveNumber(a.id);
     const bNum = getQuickMoveNumber(b.id);
 
@@ -2392,25 +2546,18 @@ function renderModalPlaylists() {
     : sortedPlaylists;
   currentModalItems = modalItems;
 
-  modalPlaylists.innerHTML = modalItems.map((playlist, index) => {
+  modalPlaylists.replaceChildren(...modalItems.map((playlist, index) => {
     const quickMoveNum = getQuickMoveNumber(playlist.id);
-    return `
-    <div class="modal-playlist ${modalFocusedIndex === index ? 'focused' : ''}"
-         data-index="${index}"
-         data-playlist-id="${playlist.id}">
-      <span class="playlist-key ${quickMoveNum ? 'assigned' : ''}">${quickMoveNum || ''}</span>
-      <span class="playlist-name">${escapeHtml(playlist.title)}</span>
-      <span class="playlist-count">${playlist.videoCount} videos</span>
-    </div>
-  `;
-  }).join('');
-
-  // Add hint at the bottom
-  modalPlaylists.innerHTML += `
-    <div class="modal-hint">
-      Press 1-9 to assign quick move to focused playlist
-    </div>
-  `;
+    const key = element('span', 'playlist-key', String(quickMoveNum || ''));
+    key.classList.toggle('assigned', !!quickMoveNum);
+    const row = element('div', 'modal-playlist', key, element('span', 'playlist-name', playlist.title),
+      element('span', 'playlist-count', `${Number(playlist.videoCount) || 0} videos`));
+    row.dataset.index = String(index);
+    row.dataset.playlistId = playlist.id;
+    row.classList.toggle('focused', modalFocusedIndex === index);
+    return row;
+  }));
+  modalPlaylists.append(element('div', 'modal-hint', 'Press 1-9 to assign quick move to focused playlist'));
 
   // Scroll focused item into view
   const focused = modalPlaylists.querySelector('.modal-playlist.focused');
@@ -2428,28 +2575,6 @@ function scrollFocusedIntoView() {
     // Use 'auto' for instant scroll response when holding keys
     focused.scrollIntoView({ block, behavior: 'auto' });
   }
-}
-
-// Parse relative time text (e.g., "3 days ago") to timestamp
-function parseRelativeTime(text) {
-  if (!text) return undefined;
-  const lowerText = text.toLowerCase();
-  const match = lowerText.match(/(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago/);
-  if (!match) return undefined;
-
-  const num = parseInt(match[1], 10);
-  const unit = match[2];
-  const now = Date.now();
-  const msPerUnit = {
-    second: 1000,
-    minute: 60 * 1000,
-    hour: 60 * 60 * 1000,
-    day: 24 * 60 * 60 * 1000,
-    week: 7 * 24 * 60 * 60 * 1000,
-    month: 30 * 24 * 60 * 60 * 1000,
-    year: 365 * 24 * 60 * 60 * 1000,
-  };
-  return now - num * (msPerUnit[unit] || 0);
 }
 
 // Derive channel activity from subscription videos
@@ -2640,7 +2765,7 @@ function importBackup() {
 async function showChannelPreview(channel) {
   const modal = document.getElementById('channel-preview-modal');
   const bannerEl = document.getElementById('channel-preview-banner');
-  const avatarEl = document.getElementById('channel-preview-avatar');
+  const avatarEl = /** @type {HTMLImageElement} */ (document.getElementById('channel-preview-avatar'));
   const nameEl = document.getElementById('channel-preview-name');
   const statsEl = document.getElementById('channel-preview-stats');
   const videosEl = document.getElementById('channel-preview-videos');
@@ -2649,7 +2774,7 @@ async function showChannelPreview(channel) {
   // Set channel info (using textContent for security)
   nameEl.textContent = channel.name;
   statsEl.textContent = channel.subscriberCount || '';
-  avatarEl.src = fixUrl(channel.thumbnail) || '';
+  avatarEl.src = fixUrl(channel.thumbnail) || 'icons/icon128.png';
 
   // Banner - use a gradient if no banner available
   bannerEl.style.backgroundImage = '';
@@ -2764,7 +2889,7 @@ function renderChannelVideos() {
   currentChannelVideos.forEach((video, index) => {
     const item = document.createElement('div');
     item.className = 'channel-video-item' + (index === channelVideoFocusIndex ? ' focused' : '');
-    item.dataset.index = index;
+    item.dataset.index = String(index);
     item.dataset.videoId = video.id;
 
     const thumb = document.createElement('img');
@@ -2797,7 +2922,7 @@ function renderChannelVideos() {
   // Scroll focused video into view
   const focused = videosEl.querySelector('.focused');
   if (focused) {
-    focused.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    focused.scrollIntoView({ behavior: scrollBehavior('smooth'), block: 'nearest', inline: 'center' });
   }
 }
 
@@ -2855,7 +2980,6 @@ function formatChannelStats(channel, isConfirming) {
 }
 
 // Render channels list
-// Note: All dynamic content is escaped via escapeHtml() or comes from trusted API sources
 function renderChannels() {
   const query = searchQuery.trim();
   if (query) {
@@ -2871,32 +2995,27 @@ function renderChannels() {
     filteredChannels = [...channels];
   }
 
-  videoList.innerHTML = filteredChannels.map((channel, index) => {
+  videoList.replaceChildren(...filteredChannels.map((channel, index) => {
     const isConfirming = pendingUnsubscribe && pendingUnsubscribe.channelId === channel.id;
     const activityClass = getActivityClass(channel);
-    const activityDot = activityClass ? `<span class="activity-dot ${activityClass}"></span>` : '';
+    const row = element('div', 'channel-item', element('span', 'video-index', String(index + 1)));
+    row.dataset.index = String(index);
+    row.dataset.channelId = channel.id;
+    row.classList.toggle('focused', index === focusedIndex);
+    row.classList.toggle('confirming', !!isConfirming);
+    if (channel.thumbnail) row.append(thumbnail('channel-thumbnail', channel.thumbnail));
+    const name = element('div', 'channel-name', channel.name);
+    name.title = channel.name;
+    const heading = element('div', 'channel-name-wrapper', name);
+    if (activityClass) heading.prepend(element('span', `activity-dot ${activityClass}`));
+    row.append(element('div', 'channel-avatar-fallback', channel.name.charAt(0).toUpperCase()),
+      element('div', 'channel-info', heading, element('div', 'channel-stats', formatChannelStats(channel, isConfirming))));
+    return row;
+  }));
 
-    return `
-    <div class="channel-item ${focusedIndex === index ? 'focused' : ''} ${isConfirming ? 'confirming' : ''}"
-         data-index="${index}"
-         data-channel-id="${channel.id}">
-      <span class="video-index">${index + 1}</span>
-      ${channel.thumbnail
-        ? `<img class="channel-thumbnail" src="${fixUrl(channel.thumbnail)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">`
-        : ''}<div class="channel-avatar-fallback">${escapeHtml(channel.name.charAt(0).toUpperCase())}</div>
-      <div class="channel-info">
-        <div class="channel-name-wrapper">
-          ${activityDot}
-          <div class="channel-name" title="${escapeHtml(channel.name)}">${escapeHtml(channel.name)}</div>
-        </div>
-        <div class="channel-stats">${escapeHtml(formatChannelStats(channel, isConfirming))}</div>
-      </div>
-    </div>
-  `;
-  }).join('');
-
-  videoCountLabelEl.textContent = 'Channels:';
-  videoCountEl.textContent = channels.length;
+  if (!filteredChannels.length) showEmptyList('No channels here yet.');
+  videoCountLabelEl.textContent = query ? 'Matches:' : 'Channels:';
+  videoCountEl.textContent = String(filteredChannels.length);
   selectedCountEl.textContent = '0';
 
   scrollFocusedIntoView();
@@ -2951,7 +3070,7 @@ async function executeUnsubscribe(channel) {
     if (result.success) {
       // Remove from channels list
       channels = channels.filter(c => c.id !== channel.id);
-      channelsCountEl.textContent = channels.length;
+      channelsCountEl.textContent = String(channels.length);
       focusedIndex = Math.min(focusedIndex, Math.max(0, channels.length - 1));
 
       // Add to undo stack
@@ -2983,7 +3102,7 @@ async function executeUnsubscribe(channel) {
 function showChannelUndoToast(channel) {
   const toast = document.createElement('div');
   toast.className = 'toast success';
-  toast.innerHTML = `Unsubscribed from ${escapeHtml(channel.name)}. Press <span class="key" style="display:inline-block;min-width:18px;height:18px;padding:0 4px;background:var(--bg-tertiary);border:1px solid var(--border-color);border-radius:2px;font-size:10px;margin:0 2px;">z</span> to undo`;
+  toast.append(`Unsubscribed from ${channel.name}. Press `, element('span', 'key', 'z'), ' to undo');
   toastContainer.appendChild(toast);
 
   // Remove after undo toast duration
@@ -3010,7 +3129,7 @@ async function undoChannelUnsubscribe() {
       // Re-insert channel at original position (or end if position no longer valid)
       const insertIndex = Math.min(lastAction.originalIndex, channels.length);
       channels.splice(insertIndex, 0, lastAction.channel);
-      channelsCountEl.textContent = channels.length;
+      channelsCountEl.textContent = String(channels.length);
       focusedIndex = insertIndex;
       renderChannels();
       resolveLoadingToast(toast, `Resubscribed to ${lastAction.channel.name}`, 'success');
@@ -3061,59 +3180,44 @@ function openConfirmDialog({ title, message, confirmText = 'Confirm' }) {
 
 function openInputDialog({ title, message = '', defaultValue = '', placeholder = '', confirmText = 'Save' }) {
   return new Promise((resolve) => {
-    const overlay = document.createElement('div');
-    overlay.className = 'modal-overlay visible';
-    overlay.innerHTML = `
-      <div class="modal" style="min-width: 380px;">
-        <h2>${escapeHtml(title)}</h2>
-        ${message ? `<p style="color: var(--text-secondary); margin: 10px 0;">${escapeHtml(message)}</p>` : ''}
-        <input id="nutube-input-dialog-value" type="text" style="width:100%;margin:10px 0 14px;padding:8px 10px;background:var(--bg-tertiary);border:1px solid var(--border-color);border-radius:6px;color:var(--text-primary);" value="${escapeHtml(defaultValue)}" placeholder="${escapeHtml(placeholder)}">
-        <div class="confirm-buttons">
-          <button class="btn-cancel" id="nutube-input-dialog-cancel">Cancel</button>
-          <button class="btn-confirm" id="nutube-input-dialog-confirm">${escapeHtml(confirmText)}</button>
-        </div>
-      </div>
-    `;
-    document.body.appendChild(overlay);
-
-    const input = overlay.querySelector('#nutube-input-dialog-value');
-    const cancel = overlay.querySelector('#nutube-input-dialog-cancel');
-    const confirm = overlay.querySelector('#nutube-input-dialog-confirm');
-
-    const cleanup = () => overlay.remove();
-    const onCancel = () => { cleanup(); resolve(null); };
-    const onConfirm = () => { const value = input.value; cleanup(); resolve(value); };
-    const onKey = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCancel();
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        onConfirm();
-      }
-    };
-
-    cancel.addEventListener('click', onCancel);
-    confirm.addEventListener('click', onConfirm);
-    overlay.addEventListener('keydown', onKey);
-    input.focus();
+    const dialog = element('dialog', 'modal', element('h2', '', title));
+    dialog.setAttribute('aria-label', title);
+    if (message) dialog.append(element('p', 'input-hint', message));
+    const input = element('input', 'search-input');
+    input.id = 'nutube-input-dialog-value';
+    input.setAttribute('aria-label', title);
+    input.value = defaultValue;
+    input.placeholder = placeholder;
+    const cancel = element('button', 'btn-cancel', 'Cancel');
+    const confirm = element('button', 'btn-confirm', confirmText);
+    dialog.append(input, element('div', 'confirm-buttons', cancel, confirm));
+    cancel.addEventListener('click', () => dialog.close());
+    confirm.addEventListener('click', () => dialog.close('save'));
+    dialog.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'Enter' && event.target === input && !event.isComposing) dialog.close('save');
+    });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      resolve(dialog.returnValue === 'save' ? input.value : null);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
     input.select();
   });
 }
 
 // Render suggestions list
 function renderSuggestions() {
-  suggestionsList.innerHTML = channelSuggestions.map((channel, index) => `
-    <div class="suggestion-item ${suggestionsFocusedIndex === index ? 'focused' : ''}"
-         data-index="${index}"
-         data-channel-id="${channel.id}">
-      <img class="suggestion-thumbnail" src="${fixUrl(channel.thumbnail)}" alt="" loading="lazy">
-      <div class="suggestion-info">
-        <div class="suggestion-name">${escapeHtml(channel.name)}</div>
-        <div class="suggestion-subs">${channel.subscriberCount || ''}</div>
-      </div>
-    </div>
-  `).join('');
+  suggestionsList.replaceChildren(...channelSuggestions.map((channel, index) => {
+    const row = element('div', 'suggestion-item', thumbnail('suggestion-thumbnail', channel.thumbnail),
+      element('div', 'suggestion-info', element('div', 'suggestion-name', channel.name),
+        element('div', 'suggestion-subs', channel.subscriberCount || '')));
+    row.dataset.index = String(index);
+    row.dataset.channelId = channel.id;
+    row.classList.toggle('focused', suggestionsFocusedIndex === index);
+    return row;
+  }));
 
   // Scroll focused into view
   const focused = suggestionsList.querySelector('.focused');
@@ -3144,7 +3248,7 @@ async function loadMoreChannels() {
         }
       }
       rebuildChannelMap();
-      channelsCountEl.textContent = channels.length;
+      channelsCountEl.textContent = String(channels.length);
       renderChannels();
     }
   } catch (e) {
@@ -3327,7 +3431,7 @@ async function deleteVideos() {
  * Optimistically updates UI then processes API calls in background.
  */
 async function deleteFromPlaylist() {
-  if (!activePlaylistId) return;
+  if (!activePlaylistId || readOnlyPlaylist()) return;
 
   const targets = getTargetVideos();
   if (targets.length === 0) return;
@@ -3395,14 +3499,12 @@ async function createNewPlaylist() {
     if (result.success && result.playlistId) {
       const newPlaylist = {
         id: result.playlistId,
+        access: 'owned',
         title: trimmedTitle,
         videoCount: 0,
       };
       playlists = [...playlists, newPlaylist];
       rebuildPlaylistMap();
-      if (playlistsCountEl) {
-        playlistsCountEl.textContent = playlists.length;
-      }
       // Clear search so the new playlist is visible
       searchQuery = '';
       searchInput.value = '';
@@ -3418,46 +3520,51 @@ async function createNewPlaylist() {
   }
 }
 
-async function deleteSelectedPlaylist() {
-  const playlist = filteredPlaylists[focusedIndex];
+async function removePlaylist(playlist) {
   if (!playlist) return;
+  const removal = playlistRemoval(playlist);
+  if (playlist.access === 'system') {
+    showToast('YouTube manages this playlist. It cannot be removed.', 'info');
+    return;
+  }
+  if (!removal) {
+    showToast('Could not verify playlist ownership. Refresh and try again.', 'info');
+    return;
+  }
 
   const confirmed = await openConfirmDialog({
-    title: 'Delete Playlist',
-    message: `Delete "${playlist.title}"? This action cannot be undone.`,
-    confirmText: 'Delete',
+    title: removal.label,
+    message: removal.message,
+    confirmText: removal.confirmText,
   });
   if (!confirmed) return;
 
-  const toast = showLoadingToast('Deleting playlist...');
+  const toast = showLoadingToast(removal.pending);
 
   try {
     const result = await sendMessage({
-      type: 'DELETE_PLAYLIST',
+      type: removal.type,
       playlistId: playlist.id,
     });
 
     if (result.success) {
       playlists = playlists.filter(p => p.id !== playlist.id);
       rebuildPlaylistMap();
-      if (playlistsCountEl) {
-        playlistsCountEl.textContent = playlists.length;
-      }
-      focusedIndex = Math.min(focusedIndex, Math.max(0, playlists.length - 1));
-      renderPlaylistBrowser();
-      resolveLoadingToast(toast, `Deleted "${playlist.title}"`, 'success');
+      renderPlaylists();
+      if (currentTab === 'playlists' && playlistBrowserLevel === 'list') renderPlaylistBrowser();
+      resolveLoadingToast(toast, removal.success, 'success');
     } else {
-      resolveLoadingToast(toast, 'Failed to delete playlist', 'error');
+      resolveLoadingToast(toast, removal.failure, 'error');
     }
   } catch (error) {
-    errorLog('Delete playlist error:', error);
-    resolveLoadingToast(toast, 'Failed to delete playlist', 'error');
+    errorLog(removal.failure, error);
+    resolveLoadingToast(toast, removal.failure, 'error');
   }
 }
 
 async function renameSelectedPlaylist() {
   const playlist = filteredPlaylists[focusedIndex];
-  if (!playlist) return;
+  if (!canEditPlaylist(playlist)) return;
 
   const newTitle = await openInputDialog({
     title: 'Rename Playlist',
@@ -3496,7 +3603,7 @@ async function renameSelectedPlaylist() {
 
 async function movePlaylistVideoUp() {
   if (currentTab !== 'playlists' || playlistBrowserLevel !== 'videos') return;
-  if (!activePlaylistId) return;
+  if (!activePlaylistId || readOnlyPlaylist()) return;
 
   const targets = getTargetVideos();
   if (targets.length === 0) return;
@@ -3553,7 +3660,7 @@ async function movePlaylistVideoUp() {
 
 async function movePlaylistVideoDown() {
   if (currentTab !== 'playlists' || playlistBrowserLevel !== 'videos') return;
-  if (!activePlaylistId) return;
+  if (!activePlaylistId || readOnlyPlaylist()) return;
 
   const targets = getTargetVideos();
   if (targets.length === 0) return;
@@ -3612,7 +3719,7 @@ async function movePlaylistVideoDown() {
 
 async function movePlaylistVideoToTop() {
   if (currentTab !== 'playlists' || playlistBrowserLevel !== 'videos') return;
-  if (!activePlaylistId) return;
+  if (!activePlaylistId || readOnlyPlaylist()) return;
 
   const targets = getTargetVideos();
   if (targets.length === 0) return;
@@ -3672,7 +3779,7 @@ async function movePlaylistVideoToTop() {
 
 async function movePlaylistVideoToBottom() {
   if (currentTab !== 'playlists' || playlistBrowserLevel !== 'videos') return;
-  if (!activePlaylistId) return;
+  if (!activePlaylistId || readOnlyPlaylist()) return;
 
   const targets = getTargetVideos();
   if (targets.length === 0) return;
@@ -3758,34 +3865,16 @@ function cycleSortMode() {
   showToast(`Sort: ${modeNames[playlistSortMode]}`, 'info');
 }
 
-function applySortToPlaylists(playlistsToSort) {
-  const sorted = [...playlistsToSort];
-
-  switch (playlistSortMode) {
-    case 'alpha':
-      sorted.sort((a, b) => a.title.toLowerCase().localeCompare(b.title.toLowerCase()));
-      break;
-    case 'alpha-reverse':
-      sorted.sort((a, b) => b.title.toLowerCase().localeCompare(a.title.toLowerCase()));
-      break;
-    case 'count-desc':
-      sorted.sort((a, b) => (b.videoCount || 0) - (a.videoCount || 0));
-      break;
-    case 'count-asc':
-      sorted.sort((a, b) => (a.videoCount || 0) - (b.videoCount || 0));
-      break;
-    case 'default':
-    default:
-      // Return as-is (YouTube's original order)
-      break;
-  }
-
-  return sorted;
-}
-
-function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '', onConfirm: onConfirmDelete }) {
+function openWatchLaterBulkDeleteDialog({
+  title,
+  videosToDelete,
+  metricLabel = '',
+  summaryText = '',
+  confirmText = 'Remove All',
+  onConfirm: onConfirmDelete,
+}) {
   const purgeModal = document.getElementById('purge-modal');
-  if (purgeModal.style.display === 'flex') return;
+  if (purgeModal.classList.contains('visible')) return;
 
   if (videosToDelete.length === 0) {
     showToast(`No ${metricLabel || 'videos'} to remove`, 'info');
@@ -3794,32 +3883,31 @@ function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '
   const purgeTitle = document.getElementById('purge-title');
   const purgeList = document.getElementById('purge-list');
   const purgeCount = document.getElementById('purge-count');
+  const confirmBtn = document.getElementById('purge-confirm');
+  const cancelBtn = document.getElementById('purge-cancel');
 
   if (purgeTitle) {
     purgeTitle.textContent = title;
   }
-  purgeCount.textContent = `${videosToDelete.length} video(s)`;
-  purgeList.innerHTML = videosToDelete.map(video => {
+  purgeCount.textContent = summaryText || `${videosToDelete.length} video(s)`;
+  if (confirmBtn) {
+    confirmBtn.textContent = confirmText;
+  }
+  purgeList.replaceChildren(...videosToDelete.map(video => {
     const metaLabel = metricLabel === 'unavailable videos'
       ? 'Unavailable'
       : `${getWatchedProgress(video)}%`;
-    return `
-      <div class="purge-item">
-        <div>
-          <div class="purge-item-title">${escapeHtml(video.title)}</div>
-          <div class="purge-item-channel">${escapeHtml(video.channel)}</div>
-        </div>
-        <div class="purge-item-progress">${metaLabel}</div>
-      </div>
-    `;
-  }).join('');
+    return element('div', 'purge-item',
+      element('div', '', element('div', 'purge-item-title', video.title),
+        element('div', 'purge-item-channel', video.channel)),
+      element('div', 'purge-item-progress', metaLabel));
+  }));
 
   purgeModal.style.display = 'flex';
-
-  const confirmBtn = document.getElementById('purge-confirm');
-  const cancelBtn = document.getElementById('purge-cancel');
+  purgeModal.classList.add('visible');
 
   const cleanup = () => {
+    purgeModal.classList.remove('visible');
     purgeModal.style.display = 'none';
     confirmBtn.removeEventListener('click', handleConfirm);
     cancelBtn.removeEventListener('click', onCancel);
@@ -3848,6 +3936,7 @@ function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '
   confirmBtn.addEventListener('click', handleConfirm);
   cancelBtn.addEventListener('click', onCancel);
   document.addEventListener('keydown', onKey, true);
+  confirmBtn.focus();
 }
 
 /**
@@ -3855,11 +3944,14 @@ function openWatchLaterBulkDeleteDialog({ title, videosToDelete, metricLabel = '
  */
 function openPurgeDialog() {
   const sourceVideos = currentTab === 'watchlater' ? watchLaterVideos : videos;
+  const threshold = getWatchedThreshold();
   const watchedVideos = sourceVideos.filter(v => isFullyWatched(v));
   openWatchLaterBulkDeleteDialog({
     title: 'Remove Watched Videos',
     videosToDelete: watchedVideos,
-    metricLabel: 'watched videos',
+    metricLabel: `watched videos at ${threshold}%+`,
+    summaryText: `${watchedVideos.length} video(s) at or above ${threshold}% watched`,
+    confirmText: 'Delete Watched',
     onConfirm: executePurge,
   });
 }
@@ -3868,7 +3960,26 @@ function openPurgeDialog() {
  * Execute the bulk purge - remove all watched videos from Watch Later
  */
 async function executePurge(watchedVideos) {
-  await enqueueWatchLaterDeleteRequest(watchedVideos, { undoAction: 'delete' });
+  const threshold = getWatchedThreshold();
+  await enqueueWatchLaterDeleteRequest(watchedVideos, {
+    undoAction: 'delete',
+    summary: (result, request) => {
+      const deleted = result.removedVideos.length;
+      const failed = result.failedVideos.length;
+      const total = request.targets.length;
+      if (failed > 0) {
+        return {
+          message: `Deleted ${deleted}/${total} watched video(s) at ${threshold}%+. Failed ${failed}.`,
+          type: 'error',
+          options: { persist: true },
+        };
+      }
+      return {
+        message: `Deleted all ${deleted} watched video(s) at ${threshold}%+.`,
+        type: 'success',
+      };
+    },
+  });
 }
 
 async function moveToTop() {
@@ -4097,6 +4208,7 @@ async function moveToBottom() {
 }
 
 async function moveToPlaylist(playlistId) {
+  if (readOnlyPlaylist()) return;
   const targets = getTargetVideos();
   if (targets.length === 0) return;
 
@@ -4173,6 +4285,7 @@ async function addToPlaylist(playlistId) {
 
 // Modal
 function openModal() {
+  if (readOnlyPlaylist()) return;
   isModalOpen = true;
   modalFocusedIndex = 0;
   modalOverlay.classList.add('visible');
@@ -4187,7 +4300,7 @@ function closeModal() {
 // Render dynamic help modal content based on current tab
 // Safe: all content is hardcoded static strings, no user input
 function renderHelpModal() {
-  const modalContent = helpModal.querySelector('.modal');
+  const modalContent = helpModal.querySelector('.help-content');
   if (!modalContent) return;
 
   // Define shortcuts by category for each tab
@@ -4203,7 +4316,7 @@ function renderHelpModal() {
     { keys: ['o', 'Enter'], desc: 'Open in YouTube' },
     { keys: ['y'], desc: 'Copy URL' },
     { keys: ['Tab'], desc: 'Next/prev tab' },
-    { keys: ['r'], desc: 'Refresh' },
+    { keys: shortcutKeys('refresh'), desc: 'Refresh' },
     { keys: ['?'], desc: 'Toggle help' },
   ];
 
@@ -4217,9 +4330,9 @@ function renderHelpModal() {
     actionsShortcuts = [
       { keys: ['Enter'], desc: 'Open playlist' },
       { keys: ['n'], desc: 'New playlist' },
-      { keys: ['⇧R'], desc: 'Rename playlist' },
+      ...(canEditPlaylist(filteredPlaylists[focusedIndex]) ? [{ keys: ['⇧R'], desc: 'Rename playlist' }] : []),
       { keys: ['⇧S'], desc: 'Sort playlists' },
-      { keys: ['x', 'd'], desc: 'Delete playlist' },
+      ...removalShortcut(),
     ];
   } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
     tabTitle = 'Playlist Videos';
@@ -4229,14 +4342,15 @@ function renderHelpModal() {
       { keys: ['Space'], desc: 'Open video / select (in ⌃v)' },
       { keys: ['⌃a'], desc: 'Select all' },
     ];
-    actionsShortcuts = [
-      { keys: ['x', 'd'], desc: 'Remove from playlist' },
+    actionsShortcuts = readOnlyPlaylist() ? [{ keys: ['Esc'], desc: 'Back to playlist list' }] : [
+      { keys: shortcutKeys('delete'), desc: 'Remove from playlist' },
       { keys: ['z'], desc: 'Undo' },
       { keys: ['⇧J', '⇧K'], desc: 'Move video down/up' },
       { keys: ['t', 'b'], desc: 'Move to top/bottom' },
-      { keys: ['m'], desc: 'Move to another playlist' },
+      { keys: shortcutKeys('move'), desc: 'Move to another playlist' },
       { keys: ['1-9'], desc: 'Quick move to playlist' },
-      { keys: ['Backspace'], desc: 'Back to playlist list' },
+      { keys: ['⇧O'], desc: 'Organize Watch Later' },
+      { keys: ['Esc'], desc: 'Back to playlist list' },
     ];
   } else if (currentTab === 'watchlater') {
     tabTitle = 'Watch Later';
@@ -4247,9 +4361,10 @@ function renderHelpModal() {
       { keys: ['⌃a'], desc: 'Select all' },
     ];
     actionsShortcuts = [
-      { keys: ['x', 'd'], desc: 'Delete' },
-      { keys: ['m'], desc: 'Move to playlist' },
+      { keys: shortcutKeys('delete'), desc: 'Delete' },
+      { keys: shortcutKeys('move'), desc: 'Move to playlist' },
       { keys: ['1-9'], desc: 'Quick move to playlist' },
+      { keys: ['⇧O'], desc: 'Organize Watch Later' },
       { keys: ['⇧J', '⇧K'], desc: 'Move video down/up' },
       { keys: ['t', 'b'], desc: 'Move to top/bottom' },
       { keys: ['u', 'z'], desc: 'Undo' },
@@ -4266,14 +4381,14 @@ function renderHelpModal() {
       { keys: ['w'], desc: 'Add to Watch Later' },
       { keys: ['h'], desc: 'Hide video(s)' },
       { keys: ['f'], desc: 'Toggle WL filter' },
-      { keys: ['m'], desc: 'Add to playlist' },
+      { keys: shortcutKeys('move'), desc: 'Add to playlist' },
       { keys: ['1-9'], desc: 'Quick add to playlist' },
     ];
   } else if (currentTab === 'channels') {
     tabTitle = 'Channels';
     actionsShortcuts = [
       { keys: ['Space', 'p'], desc: 'Preview channel' },
-      { keys: ['x', 'd'], desc: 'Unsubscribe (press twice)' },
+      { keys: shortcutKeys('delete'), desc: 'Unsubscribe (press twice)' },
       { keys: ['u', 'z'], desc: 'Undo unsubscribe' },
     ];
     previewShortcuts = [
@@ -4284,54 +4399,22 @@ function renderHelpModal() {
     ];
   }
 
-  const renderShortcutGroup = (shortcuts) => shortcuts.map(s => `
-    <div class="shortcut">
-      ${s.keys.map(k => `<span class="key">${escapeHtml(k)}</span>`).join('')}
-      <span class="shortcut-desc">${escapeHtml(s.desc)}</span>
-    </div>
-  `).join('');
-
-  // Build modal content dynamically
-  let leftColumn = `
-    <h4 style="color: var(--text-muted); font-size: 11px; margin-bottom: 8px;">NAVIGATION</h4>
-    <div class="shortcuts">${renderShortcutGroup(navigationShortcuts)}</div>
-  `;
-
-  if (selectionShortcuts.length > 0) {
-    leftColumn += `
-      <h4 style="color: var(--text-muted); font-size: 11px; margin: 16px 0 8px;">SELECTION</h4>
-      <div class="shortcuts">${renderShortcutGroup(selectionShortcuts)}</div>
-    `;
+  function addGroup(column, name, shortcuts) {
+    if (!shortcuts.length) return;
+    column.append(element('h3', 'help-section-title', name),
+      element('div', 'shortcuts', ...shortcuts.map(shortcutRow)));
   }
-
-  if (previewShortcuts.length > 0) {
-    leftColumn += `
-      <h4 style="color: var(--text-muted); font-size: 11px; margin: 16px 0 8px;">PREVIEW MODAL</h4>
-      <div class="shortcuts">${renderShortcutGroup(previewShortcuts)}</div>
-    `;
-  }
-
-  let rightColumn = '';
-  if (actionsShortcuts.length > 0) {
-    rightColumn += `
-      <h4 style="color: var(--text-muted); font-size: 11px; margin-bottom: 8px;">${escapeHtml(tabTitle.toUpperCase())} ACTIONS</h4>
-      <div class="shortcuts">${renderShortcutGroup(actionsShortcuts)}</div>
-    `;
-  }
-
-  rightColumn += `
-    <h4 style="color: var(--text-muted); font-size: 11px; margin: ${actionsShortcuts.length > 0 ? '16px' : '0'} 0 8px;">OTHER</h4>
-    <div class="shortcuts">${renderShortcutGroup(commonShortcuts)}</div>
-  `;
-
-  modalContent.innerHTML = `
-    <h2>Keyboard Shortcuts · ${escapeHtml(tabTitle)}</h2>
-    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px;">
-      <div>${leftColumn}</div>
-      <div>${rightColumn}</div>
-    </div>
-    <div class="modal-close">Press <span class="key">?</span> or <span class="key">Esc</span> to close</div>
-  `;
+  const left = element('div', '');
+  const right = element('div', '');
+  addGroup(left, 'Navigation', navigationShortcuts);
+  addGroup(left, 'Selection', selectionShortcuts);
+  addGroup(left, 'Preview modal', previewShortcuts);
+  addGroup(right, `${tabTitle} actions`, actionsShortcuts);
+  addGroup(right, 'Other', commonShortcuts);
+  const heading = element('h2', '', `Keyboard Shortcuts · ${tabTitle}`);
+  heading.id = 'help-title';
+  modalContent.replaceChildren(heading, element('div', 'help-columns', left, right),
+    element('div', 'modal-close', 'Press ', element('span', 'key', '?'), ' or ', element('span', 'key', 'Esc'), ' to close'));
 }
 
 // Help modal
@@ -4339,15 +4422,15 @@ function toggleHelp() {
   isHelpOpen = !isHelpOpen;
   if (isHelpOpen) {
     renderHelpModal();
-    helpModal.classList.add('visible');
+    helpModal.showModal();
   } else {
-    helpModal.classList.remove('visible');
+    helpModal.close();
   }
 }
 
 function closeHelp() {
   isHelpOpen = false;
-  helpModal.classList.remove('visible');
+  helpModal.close();
 }
 
 // Update visual selection (Visual Line mode only - extends selection as range)
@@ -4367,6 +4450,8 @@ function updateVisualSelection() {
 
 // Keyboard handling
 document.addEventListener('keydown', (e) => {
+  if (!isModalOpen && !isSuggestionsOpen && !isConfirmOpen && !isChannelPreviewOpen &&
+      e.target instanceof HTMLButtonElement && ['Enter', ' ', 'Tab'].includes(e.key)) return;
   if (contextMenuEl?.classList.contains('visible')) {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -4524,7 +4609,7 @@ document.addEventListener('keydown', (e) => {
   }
 
   // Handle 'gg' for go to top
-  if (e.key === 'g' && !e.ctrlKey && !e.metaKey) {
+  if (isPlainShortcut(e, 'g')) {
     if (pendingG) {
       // gg - go to top
       enableKeyboardNavMode();
@@ -4542,7 +4627,7 @@ document.addEventListener('keydown', (e) => {
   }
 
   // Reset pending g on other keys
-  if (pendingG && e.key !== 'g') {
+    if (pendingG && !isPlainShortcut(e, 'g')) {
     pendingG = false;
   }
 
@@ -4578,7 +4663,7 @@ document.addEventListener('keydown', (e) => {
     searchContainer?.classList.remove('active');
     updateMode();
     renderCurrentView();
-  } else if (e.key === 'j' || e.key === 'ArrowDown') {
+  } else if (isPlainShortcut(e, 'j') || e.key === 'ArrowDown') {
     e.preventDefault();
     enableKeyboardNavMode();
     // Cancel pending unsubscribe confirmation on navigation
@@ -4593,7 +4678,7 @@ document.addEventListener('keydown', (e) => {
     }
 
     renderCurrentView();
-  } else if (e.key === 'k' || e.key === 'ArrowUp') {
+  } else if (isPlainShortcut(e, 'k') || e.key === 'ArrowUp') {
     e.preventDefault();
     enableKeyboardNavMode();
     // Cancel pending unsubscribe confirmation on navigation
@@ -4623,7 +4708,7 @@ document.addEventListener('keydown', (e) => {
     updateMode();
     renderVideos();
     setStatus(visualModeStart !== null ? 'Visual Block: Space toggle, j/k move, Esc exit' : 'Ready');
-  } else if (e.key === 'G') {
+  } else if (isShiftShortcut(e, 'g')) {
     // Go to bottom
     enableKeyboardNavMode();
     const maxIndex = getMaxIndex();
@@ -4649,7 +4734,7 @@ document.addEventListener('keydown', (e) => {
     const pageSize = Math.floor(window.innerHeight / VIDEO_ITEM_HEIGHT_PX / 2);
     focusedIndex = Math.max(focusedIndex - pageSize, 0);
     renderCurrentView();
-  } else if (e.key === 'K') {
+  } else if (isShiftShortcut(e, 'k')) {
     // Shift+K: move video(s) up (Watch Later and Playlists)
     e.preventDefault();
     if (currentTab === 'watchlater') {
@@ -4657,7 +4742,7 @@ document.addEventListener('keydown', (e) => {
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
       movePlaylistVideoUp();
     }
-  } else if (e.key === 'J') {
+  } else if (isShiftShortcut(e, 'j')) {
     // Shift+J: move video(s) down (Watch Later and Playlists)
     e.preventDefault();
     if (currentTab === 'watchlater') {
@@ -4706,12 +4791,12 @@ document.addEventListener('keydown', (e) => {
     updateMode();
     renderVideos();
     setStatus(visualModeStart !== null ? 'Visual Line: j/k extend range, Esc exit' : 'Ready');
-  } else if (e.key === 'h') {
+  } else if (isPlainShortcut(e, 'h')) {
     // Hide video(s)
     if (currentTab === 'subscriptions') {
       toggleHideVideo();
     }
-  } else if (e.key === 'f') {
+  } else if (isPlainShortcut(e, 'f')) {
     // Toggle Watch Later filter (subscriptions tab only)
     if (currentTab === 'subscriptions') {
       toggleHideWatchLater();
@@ -4720,66 +4805,57 @@ document.addEventListener('keydown', (e) => {
     // Cycle through tabs (SHIFT+TAB goes backwards)
     e.preventDefault();
     switchTab(e.shiftKey ? getPrevTab() : getNextTab());
-  } else if (e.key === 'w' && !e.shiftKey) {
+  } else if (isPlainShortcut(e, 'w')) {
     // Toggle watched status (video views only, not playlist list)
     if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
       toggleWatched();
     }
-  } else if (e.key === 'H') {
+  } else if (isShiftShortcut(e, 'h')) {
     // Toggle hide watched (global)
     toggleHideWatched();
-  } else if (e.key === 'W') {
+  } else if (isShiftShortcut(e, 'w')) {
+    e.preventDefault();
     // Bulk purge watched videos
     if (currentTab === 'watchlater') {
       openPurgeDialog();
     } else {
       showToast('Bulk purge only available in Watch Later', 'info');
     }
-  } else if (e.key === 'n') {
+  } else if (isPlainShortcut(e, 'n')) {
     if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+      e.preventDefault();
       createNewPlaylist();
     }
-  } else if (e.key === 'R') {
+  } else if (isShiftShortcut(e, 'r')) {
     // Shift+R: Rename playlist
     if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+      e.preventDefault();
       renameSelectedPlaylist();
     }
-  } else if (e.key === 'S') {
+  } else if (isShiftShortcut(e, 's')) {
     // Shift+S: Sort playlists
     if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
       cycleSortMode();
     }
-  } else if (e.key === 'T') {
+  } else if (isShiftShortcut(e, 't')) {
     e.preventDefault();
     cycleTheme();
-  } else if (e.key === deleteActionKey || e.key === 'x' || e.key === 'd' || e.key === 'Delete' || e.key === 'Backspace') {
+  } else if (isConfiguredPlainShortcut(e, deleteActionKey) || isPlainShortcut(e, 'x') || isPlainShortcut(e, 'd') || e.key === 'Delete' || e.key === 'Backspace') {
     e.preventDefault();
-    if (currentTab === 'watchlater') {
-      deleteVideos();
-    } else if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
-      deleteSelectedPlaylist();
-    } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
-      deleteFromPlaylist();
-    } else if (currentTab === 'channels') {
-      // Unsubscribe from focused channel
-      const channel = filteredChannels[focusedIndex];
-      if (channel) confirmUnsubscribe(channel);
-    } else {
-      showToast('Cannot delete from subscriptions feed', 'info');
-    }
-  } else if (e.key === 't') {
+    runDeleteActionForCurrentView();
+  } else if (isPlainShortcut(e, 't')) {
     if (currentTab === 'watchlater') {
       moveToTop();
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
       movePlaylistVideoToTop();
     }
-  } else if (e.key === 'b') {
+  } else if (isPlainShortcut(e, 'b')) {
     if (currentTab === 'watchlater') {
       moveToBottom();
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
       movePlaylistVideoToBottom();
     }
-  } else if (e.key === moveActionKey || e.key === 'm') {
+  } else if (isConfiguredPlainShortcut(e, moveActionKey) || isPlainShortcut(e, 'm')) {
     if (currentTab === 'watchlater' || currentTab === 'subscriptions') {
       openModal();
     } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
@@ -4840,19 +4916,23 @@ document.addEventListener('keydown', (e) => {
         openVideoInYouTube(video);
       }
     }
-  } else if (e.key === refreshActionKey || e.key === 'r') {
+  } else if (isConfiguredPlainShortcut(e, refreshActionKey) || isPlainShortcut(e, 'r')) {
     loadData();
-  } else if (e.key === 'I') {
+  } else if (isShiftShortcut(e, 'o')) {
+    e.preventDefault();
+    organizeWatchLater();
+  } else if (isShiftShortcut(e, 'i')) {
     toggleSmartSort();
-  } else if (e.key === 'e') {
+  } else if (isPlainShortcut(e, 'e')) {
     if (currentTab !== 'channels' && !(currentTab === 'playlists' && playlistBrowserLevel === 'list')) {
+      e.preventDefault();
       editFocusedVideoAnnotation();
     }
-  } else if (e.key === 'B') {
+  } else if (isShiftShortcut(e, 'b')) {
     exportBackup();
-  } else if (e.key === 'L') {
+  } else if (isShiftShortcut(e, 'l')) {
     importBackup();
-  } else if (e.key === 'p') {
+  } else if (isPlainShortcut(e, 'p')) {
     // Preview channel (channels tab only)
     if (currentTab === 'channels') {
       const channel = filteredChannels[focusedIndex];
@@ -4862,24 +4942,12 @@ document.addEventListener('keydown', (e) => {
         showToast('No channel selected', 'info');
       }
     }
-  } else if (e.key === 'z' && !e.ctrlKey && !e.metaKey) {
+  } else if (isPlainShortcut(e, 'z')) {
     e.preventDefault();
-    if (currentTab === 'watchlater') {
-      undo();
-    } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
-      undo();
-    } else if (currentTab === 'channels') {
-      undoChannelUnsubscribe();
-    }
+    runUndoActionForCurrentView();
   } else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
-    if (currentTab === 'watchlater') {
-      undo();
-    } else if (currentTab === 'playlists' && playlistBrowserLevel === 'videos') {
-      undo();
-    } else if (currentTab === 'channels') {
-      undoChannelUnsubscribe();
-    }
+    runUndoActionForCurrentView();
   } else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     // Select all
@@ -4887,7 +4955,7 @@ document.addEventListener('keydown', (e) => {
       selectedIndices.add(i);
     }
     renderVideos();
-  } else if (e.key === 'u' && !e.ctrlKey && !e.metaKey) {
+  } else if (isPlainShortcut(e, 'u')) {
     // u: undo (vim-style, alternative to z)
     e.preventDefault();
     if (currentTab === 'watchlater') {
@@ -4895,7 +4963,7 @@ document.addEventListener('keydown', (e) => {
     } else if (currentTab === 'channels') {
       undoChannelUnsubscribe();
     }
-  } else if (e.key === 'o') {
+  } else if (isPlainShortcut(e, 'o')) {
     // o: open in YouTube (vim-style)
     e.preventDefault();
     if (currentTab === 'channels') {
@@ -4909,7 +4977,7 @@ document.addEventListener('keydown', (e) => {
         openVideoInYouTube(video);
       }
     }
-  } else if (e.key === 'y') {
+  } else if (isPlainShortcut(e, 'y')) {
     // y: yank/copy URL to clipboard (vim-style)
     e.preventDefault();
     let url = '';
@@ -4938,8 +5006,8 @@ document.addEventListener('keydown', (e) => {
 });
 
 // Search input
-searchInput.addEventListener('input', (e) => {
-  searchQuery = e.target.value;
+searchInput.addEventListener('input', () => {
+  searchQuery = searchInput.value;
   focusedIndex = 0;
   selectedIndices.clear();
 
@@ -4956,7 +5024,7 @@ searchInput.addEventListener('input', (e) => {
 // Load data for current tab
 async function loadData() {
   loadingEl.style.display = 'flex';
-  videoList.innerHTML = '';
+  videoList.replaceChildren();
 
   const loadingLabels = {
     'watchlater': 'Watch Later',
@@ -4982,9 +5050,8 @@ async function loadData() {
       if (videosResult.success) {
         watchLaterVideos = videosResult.data;
         videos = watchLaterVideos;
-        watchLaterCountEl.textContent = watchLaterVideos.length;
+        watchLaterCountEl.textContent = String(watchLaterVideos.length);
         renderVideos();
-        autoCleanUnavailableWatchLaterVideos();
       } else {
         throw new Error(videosResult.error || 'Failed to load videos');
       }
@@ -5002,9 +5069,6 @@ async function loadData() {
       if (playlistsResult.success) {
         playlists = playlistsResult.data;
         rebuildPlaylistMap();
-        if (playlistsCountEl) {
-          playlistsCountEl.textContent = playlists.length;
-        }
 
         // If in video view, reload that playlist
         if (playlistBrowserLevel === 'videos' && activePlaylistId) {
@@ -5029,7 +5093,7 @@ async function loadData() {
       if (channelsResult.success) {
         channels = channelsResult.data;
         rebuildChannelMap();
-        channelsCountEl.textContent = channels.length;
+        channelsCountEl.textContent = String(channels.length);
         renderChannels();
         resolveLoadingToast(toast, `Loaded ${channels.length} channels`, 'success');
       } else {
@@ -5044,7 +5108,7 @@ async function loadData() {
         subscriptionsContinuationExhausted = false;
         setLoadMoreState('hidden');
         videos = subscriptionVideos;
-        subscriptionsCountEl.textContent = subscriptionVideos.length;
+        subscriptionsCountEl.textContent = String(subscriptionVideos.length);
         renderVideos();
         resolveLoadingToast(toast, `Loaded ${subscriptionVideos.length} videos`, 'success');
       } else {
@@ -5069,19 +5133,20 @@ function showLoadError(message) {
   msgDiv.textContent = `Failed to load: ${message}`;
   errorDiv.appendChild(msgDiv);
 
-  const hintDiv = document.createElement('div');
-  hintDiv.style.cssText = 'font-size: 11px; margin-top: 8px;';
-  hintDiv.textContent = "Make sure you're logged into YouTube, then press r to retry.";
-  errorDiv.appendChild(hintDiv);
+  errorDiv.setAttribute('role', 'alert');
+  const retry = document.createElement('button');
+  retry.className = 'header-button';
+  retry.textContent = `Try again (${mappedKey('refresh', 'r')})`;
+  retry.addEventListener('click', loadData);
+  errorDiv.appendChild(retry);
 
-  videoList.innerHTML = '';
-  videoList.appendChild(errorDiv);
+  videoList.replaceChildren(errorDiv);
 }
 
 // Load all data on startup
 async function loadAllData() {
   loadingEl.style.display = 'flex';
-  videoList.innerHTML = '';
+  videoList.replaceChildren();
   loadingText.textContent = 'Loading current view...';
 
   const prefetch = async () => {
@@ -5092,7 +5157,7 @@ async function loadAllData() {
         const result = await sendMessage({ type: 'GET_WATCH_LATER' });
         if (result.success) {
           watchLaterVideos = result.data || [];
-          watchLaterCountEl.textContent = watchLaterVideos.length;
+          watchLaterCountEl.textContent = String(watchLaterVideos.length);
         }
       })());
     }
@@ -5102,7 +5167,7 @@ async function loadAllData() {
         const result = await sendMessage({ type: 'GET_SUBSCRIPTIONS' });
         if (result.success) {
           subscriptionVideos = result.data || [];
-          subscriptionsCountEl.textContent = subscriptionVideos.length;
+          subscriptionsCountEl.textContent = String(subscriptionVideos.length);
         }
       })());
     }
@@ -5113,7 +5178,7 @@ async function loadAllData() {
         if (result.success) {
           channels = result.data || [];
           rebuildChannelMap();
-          channelsCountEl.textContent = channels.length;
+          channelsCountEl.textContent = String(channels.length);
         }
       })());
     }
@@ -5124,9 +5189,6 @@ async function loadAllData() {
         if (result.success) {
           playlists = result.data || [];
           rebuildPlaylistMap();
-          if (playlistsCountEl) {
-            playlistsCountEl.textContent = playlists.length;
-          }
           renderPlaylists();
         }
       })());
@@ -5182,25 +5244,37 @@ tabWatchLater.addEventListener('click', () => switchTab('watchlater'));
 tabSubscriptions.addEventListener('click', () => switchTab('subscriptions'));
 tabChannels.addEventListener('click', () => switchTab('channels'));
 tabPlaylists.addEventListener('click', () => switchTab('playlists'));
+shortcutsList?.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const button = event.target.closest('[data-shortcut-action]');
+  if (!(button instanceof HTMLElement) || !shortcutsList.contains(button)) return;
+  event.preventDefault();
+  runShortcutAction(button.dataset.shortcutAction);
+});
 tabStrip?.addEventListener('scroll', updateTabOverflowIndicators);
 tabShiftBefore?.addEventListener('click', () => {
   if (!tabStrip) return;
   tabStrip.scrollBy({
     left: -Math.max(120, Math.floor(tabStrip.clientWidth * 0.75)),
-    behavior: 'smooth',
+    behavior: scrollBehavior('smooth'),
   });
 });
 tabShiftAfter?.addEventListener('click', () => {
   if (!tabStrip) return;
   tabStrip.scrollBy({
     left: Math.max(120, Math.floor(tabStrip.clientWidth * 0.75)),
-    behavior: 'smooth',
+    behavior: scrollBehavior('smooth'),
   });
 });
-window.addEventListener('resize', () => {
-  updateTabRolodexClasses();
-  updateTabOverflowIndicators();
-});
+openSettingsButton?.addEventListener('click', openSettingsPage);
+document.getElementById('open-help').addEventListener('click', toggleHelp);
+document.getElementById('close-help').addEventListener('click', closeHelp);
+helpModal.addEventListener('cancel', closeHelp);
+videoList.addEventListener('error', event => {
+  const image = event.target;
+  if (image instanceof HTMLImageElement && image.classList.contains('channel-thumbnail')) image.remove();
+}, true);
+window.addEventListener('resize', updateTabOverflowIndicators);
 
 // Breadcrumb click to return to playlist list
 breadcrumbEl?.querySelector('.breadcrumb-root')?.addEventListener('click', () => {
@@ -5428,7 +5502,7 @@ videoListContainerEl.addEventListener('scroll', () => {
 
 // Channel preview modal click-to-close handler
 document.getElementById('channel-preview-modal').addEventListener('click', (e) => {
-  if (e.target.classList.contains('preview-modal')) {
+  if (e.target === e.currentTarget) {
     closeChannelPreview();
   }
 });
@@ -5458,7 +5532,7 @@ document.addEventListener('visibilitychange', () => {
 // Also restore focus on any click in the app
 document.querySelector('.app')?.addEventListener('click', (e) => {
   // Don't interfere with search input or buttons
-  if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'BUTTON') {
+  if (e.target instanceof Element && !e.target.closest('input, button')) {
     restoreFocus();
   }
 });

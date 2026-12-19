@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "e682a3ab923181ba02f017f1f55cdfcac71eb9ae",
+  "pull-request-header": "Review the changes in this NuTube release.",
+  "pull-request-footer": "Merging this pull request starts the release build after CI passes.",
+  "packages": {
+    ".": {
+      "release-type": "node",
+      "initial-version": "1.1.0",
+      "package-name": "nutube",
+      "include-v-in-tag": true,
+      "include-component-in-tag": false,
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "src/manifest.json",
+          "jsonpath": "$.version"
+        }
+      ]
+    }
+  }
+}

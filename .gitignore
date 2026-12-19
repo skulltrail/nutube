@@ -3,6 +3,11 @@
 node_modules/
 *.log
 .DS_Store
+.envrc
+.infisical.yaml
+
+# Local maintainer documentation
+docs/firefox-maintainer.md
 
 # Playwright
 .playwright-mcp/
@@ -12,6 +17,8 @@ test-results/
 # Build artifacts
 coverage/
 dist/
+dist-firefox/
+web-ext-artifacts/
 
 # Worktrees
 .worktrees/

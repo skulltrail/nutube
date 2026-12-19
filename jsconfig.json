@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "strict": false,
+    "moduleDetection": "force",
+    "types": ["chrome"],
+    "noEmit": true
+  },
+  "include": ["src/**/*.js"]
+}

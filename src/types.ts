@@ -30,7 +30,8 @@
  * - ADD_TO_PLAYLIST: Add video to a playlist
  * - REMOVE_FROM_PLAYLIST: Remove video from a playlist
  * - CREATE_PLAYLIST: Create a new playlist
- * - DELETE_PLAYLIST: Delete a playlist
+ * - REMOVE_FROM_LIBRARY: Unsave another channel's playlist
+ * - DELETE_PLAYLIST: Delete an owned playlist
  * - RENAME_PLAYLIST: Rename a playlist
  * - MOVE_PLAYLIST_VIDEO: Move video within a playlist
  *
@@ -44,6 +45,8 @@
 
 export type MessageType =
   | { type: 'GET_WATCH_LATER' }
+  | { type: 'GET_ORDER' }
+  | { type: 'SAVE_ORDER'; original: string[]; target: string[] }
   | { type: 'GET_SUBSCRIPTIONS' }
   | { type: 'GET_MORE_SUBSCRIPTIONS' }
   | { type: 'GET_PLAYLISTS' }
@@ -62,6 +65,7 @@ export type MessageType =
   | { type: 'GET_PLAYLIST_VIDEOS'; playlistId: string }
   | { type: 'REMOVE_FROM_PLAYLIST'; videoId: string; setVideoId: string; playlistId: string }
   | { type: 'CREATE_PLAYLIST'; title: string }
+  | { type: 'REMOVE_FROM_LIBRARY'; playlistId: string }
   | { type: 'DELETE_PLAYLIST'; playlistId: string }
   | { type: 'RENAME_PLAYLIST'; playlistId: string; newTitle: string }
   | { type: 'MOVE_PLAYLIST_VIDEO'; playlistId: string; setVideoId: string; targetSetVideoId: string }

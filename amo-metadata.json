@@ -1,0 +1,9 @@
+{
+  "summary": {
+    "en-US": "A keyboard-driven YouTube playlist and subscription manager."
+  },
+  "categories": ["other"],
+  "version": {
+    "license": "MIT"
+  }
+}
