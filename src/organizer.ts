@@ -67,7 +67,7 @@ export async function openOrganizer(request: Request, update: (videos: Video[]) 
     const reset = () => {
       apply.disabled = true;
       status.setAttribute('role', 'status');
-      status.textContent = `${original.length} videos in saved order. Filters and smart sort are ignored.`;
+      status.textContent = `${original.length} videos in saved order. Filters and dashboard sorting are ignored.`;
       labels(original, 'Original');
     };
     reset();

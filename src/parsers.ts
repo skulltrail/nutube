@@ -6,6 +6,7 @@ export interface Video {
   thumbnail: string;
   duration: string;
   publishedAt: string;
+  genre?: string;
   setVideoId?: string;
   watched?: boolean;
   progressPercent?: number;
@@ -61,6 +62,16 @@ function extractDurationAndProgressFromRenderer(renderer: any): { duration: stri
   return result;
 }
 
+const relativeAge = /\b(?:just now|(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago)\b/i;
+
+function playlistPublishTime(renderer: any): string {
+  const published = readText(renderer.publishedTimeText);
+  if (published) return published;
+  // Playlist rows often put the upload age after the view count.
+  const info = readText(renderer.videoInfo);
+  return info.match(relativeAge)?.[0] || '';
+}
+
 export function parseVideoItem(item: any): Video | null {
   if (!item || typeof item !== 'object') return null;
   const renderer = item.playlistVideoRenderer || item.playlistPanelVideoRenderer;
@@ -84,7 +95,8 @@ export function parseVideoItem(item: any): Video | null {
     channelId,
     thumbnail,
     duration,
-    publishedAt: readText(renderer.publishedTimeText),
+    publishedAt: playlistPublishTime(renderer),
+    genre: [renderer.genre, renderer.category].find(value => typeof value === 'string' && value.trim()),
     setVideoId,
     watched,
     progressPercent,
@@ -223,10 +235,9 @@ export function parseRelativeTime(text: string): number | undefined {
 export function parseRelativeAgeMs(text: string): number | undefined {
   if (!text) return undefined;
 
-  const lowerText = text.toLowerCase();
-  if (/\bjust now\b/.test(lowerText)) return 0;
-  const match = lowerText.match(/(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago/);
-  return match ? Number(match[1]) * msPerUnit[match[2]] : undefined;
+  const match = text.match(relativeAge);
+  if (!match) return undefined;
+  return match[1] ? Number(match[1]) * msPerUnit[match[2].toLowerCase()] : 0;
 }
 
 const msPerUnit: Record<string, number> = {

@@ -48,8 +48,8 @@ test.describe('NuTube Extension', () => {
     await context.addInitScript(() => {
       if (location.protocol !== 'chrome-extension:' || location.search === '?relay') return;
       const videos = [
-        { id: 'first', setVideoId: 'a', title: 'A "quoted" title & <more>', channel: 'Studio', duration: '1:23', progressPercent: 76 },
-        { id: 'second', setVideoId: 'b', title: 'Café recordings', channel: 'Live', duration: '3:45' },
+        { id: 'first', setVideoId: 'a', title: 'A "quoted" title & <more>', channel: 'Studio', duration: '1:23', progressPercent: 76, publishedAt: '2 weeks ago' },
+        { id: 'second', setVideoId: 'b', title: 'Café recordings', channel: 'Live', duration: '3:45', publishedAt: '1 hour ago', genre: 'Music' },
       ];
       Object.defineProperty(chrome.runtime, 'sendMessage', {
         value: (message: { type: string; target?: string[] }, respond: (result: object) => void) => {
@@ -123,6 +123,56 @@ test.describe('NuTube Extension', () => {
     await page.locator('#tab-playlists').click();
     await expect(page.locator('.playlist-title')).toHaveText('A "playlist"');
 
+    await page.close();
+  });
+
+  test('Watch Later views persist locally and leave the organizer in saved order', async () => {
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
+    await page.locator('#tab-watchlater').click();
+    const sort = page.getByRole('combobox', { name: 'Sort Watch Later' });
+    const first = page.locator('.video-item').first();
+    await expect(sort).toHaveValue('custom');
+    await expect(first).toContainText('quoted');
+    await page.keyboard.press('Shift+S');
+    await expect(sort).toBeFocused();
+    await page.keyboard.press('Escape');
+    await sort.blur();
+    await page.keyboard.press('v');
+    await expect(first).toHaveClass(/selected/);
+    await sort.selectOption('channel');
+    await expect(first).toContainText('Café');
+    await expect(page.locator('.video-item.selected')).toHaveCount(0);
+    await sort.selectOption('genre');
+    await expect(first).toContainText('Live · Music');
+    await page.keyboard.press('e');
+    const input = page.locator('#nutube-input-dialog-value');
+    await input.press('Enter');
+    await input.fill('genre:sports');
+    await input.press('Enter');
+    await expect(first).toContainText('Live · sports');
+    await sort.selectOption('oldest');
+    await expect(first).toContainText('2 weeks ago');
+    await sort.selectOption('newest');
+    await expect(first).toContainText('1 hour ago');
+    await sort.selectOption('shortest');
+    await expect(first).toContainText('1:23');
+    await sort.selectOption('longest');
+    await page.reload();
+    await expect(sort).toHaveValue('longest');
+    await expect(first).toContainText('3:45');
+    await page.keyboard.press('t');
+    await expect(page.getByText(/Choose Custom/)).toBeVisible();
+    await page.keyboard.press('Shift+O');
+    await expect(page.getByLabel('Original queue').getByRole('listitem').first()).toContainText('quoted');
+    await page.keyboard.press('Escape');
+    await page.locator('#tab-subscriptions').click();
+    await expect(sort).toBeHidden();
+    await page.locator('#tab-watchlater').click();
+    await page.keyboard.press('Shift+I');
+    await expect(sort).toHaveValue('smart');
+    await sort.selectOption('custom');
+    await expect(first).toContainText('quoted');
     await page.close();
   });
 
@@ -358,6 +408,7 @@ test.describe('NuTube Extension', () => {
     await page.setViewportSize({ width: 320, height: 568 });
     await page.goto(`chrome-extension://${extensionId}/dashboard.html?surface=sidepanel`);
     await expect(page.locator('.video-item')).toHaveCount(2);
+    await expect(page.getByRole('combobox', { name: 'Sort Watch Later' })).toBeInViewport({ ratio: 1 });
     const help = page.getByRole('button', { name: 'Keyboard shortcuts' });
     await help.click({ timeout: 3000 });
     const dialog = page.getByRole('dialog', { name: /Keyboard Shortcuts/ });

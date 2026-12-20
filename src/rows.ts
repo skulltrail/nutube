@@ -41,7 +41,7 @@ interface VideoState {
   inWatchLater: boolean;
   annotated: boolean;
   progress: number;
-  publishedAt: string;
+  detail: string;
 }
 
 export function videoRow(video: Video, index: number, state: VideoState): HTMLDivElement {
@@ -55,7 +55,7 @@ export function videoRow(video: Video, index: number, state: VideoState): HTMLDi
   }
   const title = element('div', 'video-title', video.title);
   title.title = video.title;
-  const description = state.publishedAt ? `${video.channel} · ${state.publishedAt}` : video.channel;
+  const description = state.detail ? `${video.channel} · ${state.detail}` : video.channel;
   const meta = element('div', 'video-meta');
   if (state.unavailable) meta.append(element('span', 'unavailable-indicator', 'Unavailable'));
   if (state.inWatchLater) {

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { compareSubscriptionVideosByPublishTime, fuzzyScore, scoreVideo, sortPlaylists, watchedProgress } from '../src/library';
+import { compareSubscriptionVideosByPublishTime, fuzzyScore, scoreVideo, sortPlaylists, sortVideos, videoGenre, watchedProgress } from '../src/library';
 
 it('matches accents, prefers contiguous words and rejects incomplete matches', () => {
   expect(fuzzyScore('cafe', 'Café')).toBeGreaterThan(fuzzyScore('cafe', 'c a f e'));
@@ -27,6 +27,39 @@ it('keeps unknown dates stable after dated subscriptions', () => {
   const dates = ['LIVE', '2 days ago', 'just now', '', '1 hour ago'];
   const sorted = dates.map(publishedAt => ({ publishedAt })).sort(compareSubscriptionVideosByPublishTime);
   expect(sorted.map(v => v.publishedAt)).toEqual(['just now', '1 hour ago', '2 days ago', 'LIVE', '']);
+});
+
+const queue = [
+  { id: 'a', title: 'Lesson 10', channel: 'Zoo', duration: '1:02:00', publishedAt: '2 days ago' },
+  { id: 'b', title: 'Unknown', channel: 'Unknown', duration: 'LIVE', publishedAt: '' },
+  { id: 'c', title: 'Lesson 2', channel: 'Álpha', duration: '9:59', publishedAt: 'Streamed 2 hours ago' },
+  { id: 'd', title: 'Chess', channel: 'alpha', duration: '10:00', publishedAt: '2 days ago' },
+  { id: 'e', title: 'Deleted', channel: 'Unavailable', duration: '', publishedAt: '', unavailable: true },
+];
+
+it.each([
+  ['custom', 'abcde'], ['channel', 'cdabe'], ['channel-desc', 'acdbe'],
+  ['title', 'dcabe'], ['title-desc', 'acdbe'], ['genre', 'acdbe'],
+  ['oldest', 'adcbe'], ['newest', 'cadbe'], ['shortest', 'cdabe'], ['longest', 'adcbe'],
+])('sorts by %s without mutating the queue or reversing ties', (mode, expected) => {
+  expect(sortVideos(queue, mode).map(v => v.id).join('')).toBe(expected);
+  expect(queue.map(v => v.id).join('')).toBe('abcde');
+});
+
+it('mixes calendar dates with relative ages and puts invalid durations last', () => {
+  const older = { ...queue[0], publishedAt: '2005-01-01', duration: '2:90' };
+  for (const mode of ['newest', 'longest', 'shortest']) {
+    expect(sortVideos([older, queue[2]], mode)).toEqual([queue[2], older]);
+  }
+});
+
+it('prefers genre overrides to metadata and labels local guesses', () => {
+  const video = { title: 'Chess', channel: 'Science TV', genre: 'Games' };
+  expect(videoGenre(video, ['note', 'genre: Strategy'])).toEqual({ name: 'Strategy', inferred: false });
+  expect(videoGenre(video)).toEqual({ name: 'Games', inferred: false });
+  expect(videoGenre({ ...video, genre: '' })).toEqual({ name: 'Sports', inferred: true });
+  expect(videoGenre({ title: 'New episode', channel: 'Science TV' })?.name).toBe('Science & technology');
+  expect(videoGenre(queue[1])).toBeUndefined();
 });
 
 it.each([
