@@ -2796,6 +2796,8 @@ function importBackup() {
         lastActiveTab: data.lastActiveTab || currentTab,
         videoAnnotations: data.videoAnnotations || videoAnnotations,
       });
+      // Imported sorting and filters can put different videos at selected indices.
+      setSingleFocusedSelection(0);
       showToast('Backup imported. Reloading view...', 'success');
       loadAllData();
     } catch (error) {

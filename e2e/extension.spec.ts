@@ -176,6 +176,32 @@ test.describe('NuTube Extension', () => {
     await page.close();
   });
 
+  test('importing a different Watch Later sort clears the previous selection', async () => {
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
+    await page.locator('#tab-watchlater').click();
+    const sort = page.getByRole('combobox', { name: 'Sort Watch Later' });
+    const first = page.locator('.video-item').first();
+    await expect(first).toContainText('quoted');
+    await page.keyboard.press('v');
+    await expect(first).toHaveClass(/selected/);
+
+    const chooser = page.waitForEvent('filechooser');
+    await page.keyboard.press('Shift+L');
+    await (await chooser).setFiles({
+      name: 'backup.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ watchLaterSort: 'longest' })),
+    });
+    await expect(sort).toHaveValue('longest');
+    await expect(first).toContainText('Café');
+    await expect(page.locator('.video-item.selected')).toHaveCount(0);
+    await page.keyboard.press('j');
+    await expect(page.locator('.video-item.selected')).toHaveCount(0);
+    await sort.selectOption('custom');
+    await page.close();
+  });
+
   test('organizer previews locally and saves only a valid, current plan', async () => {
     const page = await context.newPage();
     await page.goto(`chrome-extension://${extensionId}/dashboard.html`);
