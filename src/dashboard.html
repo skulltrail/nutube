@@ -1071,6 +1071,35 @@
     .search-container {
       padding: 0 8px 8px;
       position: relative;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    #search-input {
+      flex: 1 1 200px;
+      min-width: 0;
+    }
+
+    .queue-sort:not([hidden]) {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-secondary);
+      font-size: 12px;
+      max-width: 100%;
+    }
+
+    #queue-sort {
+      min-width: 0;
+      width: auto;
+      cursor: pointer;
+    }
+
+    @media (max-width: 520px) {
+      .queue-sort, #queue-sort {
+        flex: 1 1 auto;
+      }
     }
 
     .search-input {
@@ -2232,6 +2261,22 @@
             placeholder="Search this list  (/)"
             autocomplete="off"
           >
+          <label class="queue-sort" hidden title="Change the Watch Later view (Shift+S)">
+            Sort
+            <select id="queue-sort" class="search-input" aria-label="Sort Watch Later" aria-keyshortcuts="Shift+S">
+              <option value="custom">Custom</option>
+              <option value="channel">Channel A–Z</option>
+              <option value="channel-desc">Channel Z–A</option>
+              <option value="genre">Genre</option>
+              <option value="oldest">Upload · oldest first</option>
+              <option value="newest">Upload · newest first</option>
+              <option value="shortest">Shortest first</option>
+              <option value="longest">Longest first</option>
+              <option value="title">Title A–Z</option>
+              <option value="title-desc">Title Z–A</option>
+              <option value="smart">Smart</option>
+            </select>
+          </label>
         </div>
         <div class="video-list-container" id="video-list-container">
           <div class="loading" id="loading" role="status">

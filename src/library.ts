@@ -37,10 +37,73 @@ export function watchedProgress(
 }
 
 function parseDurationSeconds(duration: string): number | null {
-  if (!duration || typeof duration !== 'string' || !duration.includes(':')) return null;
+  if (!/^\d+(?::[0-5]\d){1,2}$/.test(duration)) return null;
   const parts = duration.split(':').map(Number);
-  if (parts.some(Number.isNaN) || parts.length > 3) return null;
   return parts.reduce((total, part) => total * 60 + part, 0);
+}
+
+const genres: [string, RegExp][] = [
+  ['Gaming', /\b(gaming|gamers?|video games?|gameplay|nintendo|xbox|playstation|minecraft|gta|esports)\b/i],
+  ['Sports', /\b(sports?|football(?:er)?s?|f[uú]tbol|soccer|basketball|baseball|nba|nfl|premier league|la liga|f1|formula 1|chess)\b/i],
+  ['Film & TV', /\b(films?|movies?|cinema|hollywood|marvel|avengers|netflix|tv shows?|season \d+|finale|trailer)\b/i],
+  ['Science & technology', /\b(science|tech|technology|engineering|programming|software|linux|docker|kubernetes|devops|homelab|servers?|smart home|ai|gpus?|gadgets?|computers?|iphones?|android|smartphones?|internet|encryption|physics|math)\b/i],
+  ['Music', /\b(official audio|lyrics?|songs?|albums?|concert|guitar|piano|music)\b/i],
+  ['Business & finance', /\b(business|finance|money|economy|economics|investing|tax|banking|income|paychecks?|wealth)\b/i],
+  ['News & politics', /\b(news|politics|congress|president|elections?|government|parliament|democrats?|republicans?)\b/i],
+  ['History', /\b(history|ancient|historical|medieval|archaeology|world war)\b/i],
+  ['Food & travel', /\b(cooking|recipes?|food|kitchen|travel|tourism|vacation)\b/i],
+  ['Health & fitness', /\b(health|fitness|workout|gym|medicine|nutrition|weight loss)\b/i],
+  ['Comedy', /\b(comedy|funniest|stand-up|pranks?|sketch comedy)\b/i],
+  ['Education', /\b(education|tutorial|course|lesson|explained|how to)\b/i],
+];
+
+export function videoGenre(video: Pick<Video, 'title' | 'channel' | 'genre'>, tags: string[] = []) {
+  const override = tags.find(tag => /^genre:\s*\S/i.test(tag))?.slice(6).trim();
+  const name = override || video.genre?.trim();
+  if (name) return { name, inferred: false };
+  for (const text of [video.title, video.channel.replace(/([a-z])([A-Z])/g, '$1 $2')]) {
+    const match = genres.find(([, pattern]) => pattern.test(text));
+    if (match) return { name: match[0], inferred: true };
+  }
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+type SortableVideo = Pick<Video, 'title' | 'channel' | 'duration' | 'publishedAt' | 'genre' | 'unavailable'>;
+
+// Compute keys once. Equal and missing values retain their saved positions relative to each other.
+export function sortVideos<T extends SortableVideo>(
+  videos: T[], mode: string, genre = (video: T) => videoGenre(video)?.name
+): T[] {
+  const now = Date.now();
+  function key(video: T) {
+    if (video.unavailable) return;
+    switch (mode) {
+      case 'channel':
+      case 'channel-desc':
+        return video.channel === 'Unknown' ? undefined : video.channel.trim() || undefined;
+      case 'title':
+      case 'title-desc':
+        return video.title === 'Unknown' ? undefined : video.title.trim() || undefined;
+      case 'genre':
+        return genre(video);
+      case 'shortest':
+      case 'longest':
+        return parseDurationSeconds(video.duration);
+      case 'newest':
+      case 'oldest': {
+        const age = parseRelativeAgeMs(video.publishedAt);
+        if (age !== undefined) return now - age;
+        const date = Date.parse(video.publishedAt);
+        return Number.isFinite(date) ? date : undefined;
+      }
+    }
+  }
+  const direction = ['channel-desc', 'title-desc', 'longest', 'newest'].includes(mode) ? -1 : 1;
+  return videos.map(video => ({ video, value: key(video) })).sort(({ value: a }, { value: b }) => {
+    if (a == null) return b == null ? 0 : 1;
+    if (b == null) return -1;
+    return direction * (typeof a === 'number' && typeof b === 'number' ? a - b : collator.compare(String(a), String(b)));
+  }).map(item => item.video);
 }
 
 export function scoreVideo(

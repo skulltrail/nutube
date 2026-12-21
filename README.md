@@ -96,6 +96,12 @@ For `--xpi --open`, the browser must be on your PATH, a named macOS app, or spec
 
 ## 🔥 Workflows
 
+### Sort Watch Later
+
+Use **Sort** beside search or press **Shift+S**. Choose **Custom** to see the curated YouTube order and make manual moves. Other views sort by channel, genre, upload time, duration, title or Smart ranking. NuTube remembers the view on this device. Switching views clears row selections and leaves the saved queue unchanged.
+
+Upload sorting uses the dates or approximate ages YouTube supplies. Ties keep their saved order and missing values go last. **Genre** uses the video's category when available and marks guesses based on title or channel as inferred. Press **e** and add a tag such as `genre:Sports` to override the label. Unclassified videos appear last.
+
 ### Organize Watch Later
 
 Press **Shift+O** on the dashboard to read the full saved queue, including watched and hidden entries. Use the original row numbers to plan moves, even when other rows will shift. For example, to put videos 12 and 15 together after video 3 and move video 17 before video 6, enter the following in **Moves**.

@@ -37,6 +37,14 @@ interface Playlist {
 // ============================================================================
 
 describe('parseVideoItem', () => {
+  it('reads upload age separately from view count and keeps supplied categories', () => {
+    const video = parseVideoItem({ playlistVideoRenderer: {
+      videoId: 'v', category: 'Comedy',
+      videoInfo: { runs: [{ text: '300 views' }, { text: ' • ' }, { text: '3 weeks ago' }] },
+    } });
+    expect(video).toMatchObject({ publishedAt: '3 weeks ago', genre: 'Comedy' });
+  });
+
   it('should parse a complete playlistVideoRenderer', () => {
     const video = parseVideoItem(mockPlaylistVideoRenderer);
 

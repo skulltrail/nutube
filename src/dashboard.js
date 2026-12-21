@@ -31,7 +31,7 @@
  * The .focused and .selected classes indicate state.
  */
 
-import { compareSubscriptionVideosByPublishTime, fuzzyScore, scoreVideo, sortPlaylists, watchedProgress } from './library';
+import { compareSubscriptionVideosByPublishTime, fuzzyScore, scoreVideo, sortPlaylists, sortVideos, videoGenre, watchedProgress } from './library';
 import { parseRelativeTime } from './parsers';
 import { openOrganizer } from './organizer';
 import { element, fixUrl, shortcutRow, thumbnail, videoRow } from './rows';
@@ -318,6 +318,7 @@ const statusMessage = document.getElementById('status-message');
 const modeIndicatorEl = document.getElementById('mode-indicator');
 const searchInput = /** @type {HTMLInputElement} */ (document.getElementById('search-input'));
 const searchContainer = document.querySelector('.search-container');
+const queueSort = /** @type {HTMLSelectElement} */ (document.getElementById('queue-sort'));
 const modalOverlay = document.getElementById('modal-overlay');
 const modalPlaylists = document.getElementById('modal-playlists');
 const toastContainer = document.getElementById('toast-container');
@@ -532,6 +533,7 @@ function renderShortcuts() {
           { keys: ['1-9'], desc: 'Quick move', action: 'move' },
           { keys: ['t', 'b'], desc: 'Move top/bottom' },
           { keys: ['O'], desc: 'Organize Watch Later', action: 'organize' },
+          { keys: ['S'], desc: 'Sort Watch Later', action: 'sort-queue' },
           { keys: ['w'], desc: 'Toggle watched', action: 'toggle-watched' },
           { keys: ['H'], desc: 'Hide watched', action: 'toggle-hide-watched' },
           { keys: ['W'], desc: 'Purge watched', action: 'purge-watched' },
@@ -844,8 +846,10 @@ async function saveThemePref() {
 
 async function loadSmartSortPref() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(['smartSortEnabled'], (result) => {
+    chrome.storage.local.get(['smartSortEnabled', 'watchLaterSort'], (result) => {
       smartSortEnabled = result.smartSortEnabled === true;
+      queueSort.value = result.watchLaterSort ?? (smartSortEnabled ? 'smart' : 'custom');
+      if (!queueSort.value) queueSort.value = 'custom';
       resolve();
     });
   });
@@ -1095,7 +1099,23 @@ function toggleHideWatched() {
   showToast(`${state} watched videos`, 'success');
 }
 
+function openQueueSort() {
+  queueSort.focus();
+  queueSort.showPicker?.();
+}
+
+function setQueueSort(mode) {
+  queueSort.value = mode;
+  chrome.storage.local.set({ watchLaterSort: mode });
+  // Selections are row indices. Never carry one over to a different video.
+  setSingleFocusedSelection(0);
+  renderVideos();
+}
+
 function toggleSmartSort() {
+  if (currentTab === 'watchlater') {
+    return setQueueSort(queueSort.value === 'smart' ? 'custom' : 'smart');
+  }
   smartSortEnabled = !smartSortEnabled;
   saveSmartSortPref();
   renderCurrentView();
@@ -1206,6 +1226,7 @@ function resolveLoadingToast(toast, message, type = 'success', options = {}) {
 // Tab switching
 /** @param {string} tab @param {ScrollBehavior} [behavior] */
 function updateTabStateUI(tab, behavior = 'smooth') {
+  queueSort.parentElement.hidden = tab !== 'watchlater';
   for (const button of getTabButtons()) {
     const active = button.dataset.tab === tab;
     button.classList.toggle('active', active);
@@ -1709,6 +1730,8 @@ function executeShortcutAction(action) {
       return showToast('Notes are available on videos', 'info');
     case 'organize':
       return organizeWatchLater();
+    case 'sort-queue':
+      return openQueueSort();
     case 'smart-sort':
       return toggleSmartSort();
     case 'export-backup':
@@ -2449,34 +2472,48 @@ function renderVideos() {
         scored.push({ video, score });
       }
     }
-    scored.sort((a, b) => b.score - a.score);
+    if (currentTab !== 'watchlater') scored.sort((a, b) => b.score - a.score);
     filteredVideos = scored.map(item => item.video);
   } else {
     filteredVideos = [...baseVideos];
   }
 
-  // The subscriptions feed should always read as a timeline. YouTube's nested
-  // response is not guaranteed to arrive in publish order, so normalize it
-  // here and keep undated items after videos with a known relative date.
+  const mode = currentTab === 'watchlater' ? queueSort.value : '';
+  const genres = new Map();
+  if (mode === 'genre') {
+    for (const video of filteredVideos) {
+      genres.set(video, videoGenre(video, getVideoAnnotation(video.id).tags));
+    }
+  }
+  // The subscriptions feed retains its own timeline.
   if (currentTab === 'subscriptions' && !query) {
     filteredVideos.sort(compareSubscriptionVideosByPublishTime);
-  } else if (smartSortEnabled) {
+  } else if (mode ? mode === 'smart' : smartSortEnabled) {
     const threshold = getWatchedThreshold();
     filteredVideos = filteredVideos
       .map(video => ({ video, score: scoreVideo(video, getWatchedProgress(video), threshold) }))
       .sort((a, b) => b.score - a.score)
       .map(item => item.video);
+  } else if (mode && mode !== 'custom') {
+    filteredVideos = sortVideos(filteredVideos, mode, video => genres.get(video)?.name);
   }
 
   videoList.replaceChildren(...filteredVideos.map((video, index) => {
     const progress = getWatchedProgress(video);
     const annotation = getVideoAnnotation(video.id);
+    let detail = '';
+    if (currentTab === 'subscriptions' || mode === 'oldest' || mode === 'newest') {
+      detail = video.publishedAt || 'Publish time unavailable';
+    } else if (mode === 'genre') {
+      const genre = genres.get(video);
+      detail = genre ? genre.name + (genre.inferred ? ' (inferred)' : '') : 'Unclassified';
+    }
     return videoRow(video, index, {
       progress, selected: selectedIndices.has(index), focused: focusedIndex === index,
       watched: progress >= getWatchedThreshold(), unavailable: isUnavailableVideo(video),
       inWatchLater: currentTab === 'subscriptions' && isInWatchLater(video.id),
       annotated: Boolean(annotation.note || annotation.tags?.length),
-      publishedAt: currentTab === 'subscriptions' ? video.publishedAt || 'Publish time unavailable' : '',
+      detail,
     });
   }));
 
@@ -2673,9 +2710,9 @@ async function editFocusedVideoAnnotation() {
 
   const tagsRaw = await openInputDialog({
     title: 'Edit Video Tags',
-    message: 'Comma-separated tags (for search and smart filtering).',
+    message: 'Separate tags with commas. Use genre:Sports to set the genre.',
     defaultValue: (current.tags || []).join(', '),
-    placeholder: 'tutorial, longform, music',
+    placeholder: 'tutorial, longform, genre:Music',
     confirmText: 'Save',
   });
   if (tagsRaw === null) return;
@@ -2692,7 +2729,12 @@ async function editFocusedVideoAnnotation() {
     updatedAt: Date.now(),
   };
   await saveVideoAnnotations();
-  renderVideos();
+  if (currentTab === 'watchlater' && queueSort.value === 'genre') {
+    setSingleFocusedSelection(focusedIndex);
+    renderVideosWithPreferredFocus(video.id);
+  } else {
+    renderVideos();
+  }
   showToast('Annotation saved', 'success');
 }
 
@@ -2718,6 +2760,7 @@ function exportBackup() {
     hideWatchLaterInSubs,
     hideWatched,
     playlistSortMode,
+    watchLaterSort: queueSort.value,
     themePref,
     lastActiveTab: currentTab,
     videoAnnotations,
@@ -2748,10 +2791,13 @@ function importBackup() {
         hideWatchLaterInSubs: data.hideWatchLaterInSubs ?? hideWatchLaterInSubs,
         hideWatched: data.hideWatched ?? hideWatched,
         playlistSortMode: data.playlistSortMode || playlistSortMode,
+        watchLaterSort: data.watchLaterSort || queueSort.value,
         themePref: data.themePref || themePref,
         lastActiveTab: data.lastActiveTab || currentTab,
         videoAnnotations: data.videoAnnotations || videoAnnotations,
       });
+      // Imported sorting and filters can put different videos at selected indices.
+      setSingleFocusedSelection(0);
       showToast('Backup imported. Reloading view...', 'success');
       loadAllData();
     } catch (error) {
@@ -3982,7 +4028,15 @@ async function executePurge(watchedVideos) {
   });
 }
 
+function canReorderQueue() {
+  if (currentTab !== 'watchlater') return false;
+  if (queueSort.value === 'custom') return true;
+  showToast('Choose Custom to move videos in the saved queue.', 'info');
+  return false;
+}
+
 async function moveToTop() {
+  if (!canReorderQueue()) return;
   const targets = getTargetVideos();
   if (targets.length === 0) return;
 
@@ -4036,7 +4090,7 @@ async function moveToTop() {
 }
 
 async function moveWatchLaterVideoUp() {
-  if (currentTab !== 'watchlater') return;
+  if (!canReorderQueue()) return;
 
   const targets = getTargetVideos();
   if (targets.length === 0) return;
@@ -4094,7 +4148,7 @@ async function moveWatchLaterVideoUp() {
 }
 
 async function moveWatchLaterVideoDown() {
-  if (currentTab !== 'watchlater') return;
+  if (!canReorderQueue()) return;
 
   const targets = getTargetVideos();
   if (targets.length === 0) return;
@@ -4154,6 +4208,7 @@ async function moveWatchLaterVideoDown() {
 }
 
 async function moveToBottom() {
+  if (!canReorderQueue()) return;
   const targets = getTargetVideos();
   if (targets.length === 0) return;
 
@@ -4365,6 +4420,7 @@ function renderHelpModal() {
       { keys: shortcutKeys('move'), desc: 'Move to playlist' },
       { keys: ['1-9'], desc: 'Quick move to playlist' },
       { keys: ['⇧O'], desc: 'Organize Watch Later' },
+      { keys: ['⇧S'], desc: 'Sort Watch Later' },
       { keys: ['⇧J', '⇧K'], desc: 'Move video down/up' },
       { keys: ['t', 'b'], desc: 'Move to top/bottom' },
       { keys: ['u', 'z'], desc: 'Undo' },
@@ -4450,6 +4506,10 @@ function updateVisualSelection() {
 
 // Keyboard handling
 document.addEventListener('keydown', (e) => {
+  if (e.target === queueSort) {
+    if (e.key === 'Escape') queueSort.blur();
+    return;
+  }
   if (!isModalOpen && !isSuggestionsOpen && !isConfirmOpen && !isChannelPreviewOpen &&
       e.target instanceof HTMLButtonElement && ['Enter', ' ', 'Tab'].includes(e.key)) return;
   if (contextMenuEl?.classList.contains('visible')) {
@@ -4833,8 +4893,10 @@ document.addEventListener('keydown', (e) => {
       renameSelectedPlaylist();
     }
   } else if (isShiftShortcut(e, 's')) {
-    // Shift+S: Sort playlists
-    if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
+    if (currentTab === 'watchlater') {
+      e.preventDefault();
+      openQueueSort();
+    } else if (currentTab === 'playlists' && playlistBrowserLevel === 'list') {
       cycleSortMode();
     }
   } else if (isShiftShortcut(e, 't')) {
@@ -5003,6 +5065,11 @@ document.addEventListener('keydown', (e) => {
       });
     }
   }
+});
+
+queueSort.addEventListener('change', () => {
+  setQueueSort(queueSort.value);
+  queueSort.blur();
 });
 
 // Search input
